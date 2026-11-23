@@ -4,8 +4,19 @@ import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
 import { useConfirm } from '../context/ConfirmDialogContext';
 import { useHeaderSlot } from '../context/HeaderSlotContext';
-import { classesApi, teachersApi, coursesApi } from '../services/api';
+import { classesApi, teachersApi, coursesApi, classroomsApi } from '../services/api';
 import { UserAvatar } from '../components/common/UserAvatar';
+
+// Helper to safely format Date to YYYY-MM-DD in local timezone (avoids UTC toISOString shift)
+const toLocalDateStr = (date) => {
+  if (!date) return '';
+  const d = date instanceof Date ? date : new Date(date);
+  if (isNaN(d.getTime())) return '';
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+};
 import {
   Users,
   Search,
@@ -43,12 +54,21 @@ export const ClassesView = () => {
   const [classes, setClasses] = useState([]);
   const [teachers, setTeachers] = useState([]);
   const [courses, setCourses] = useState([]);
+  const [classrooms, setClassrooms] = useState([]);
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
 
   // Roster modal
   const [selectedClassRoster, setSelectedClassRoster] = useState(null);
   const [rosterStudents, setRosterStudents] = useState([]);
+
+  // Preset time slots
+  const TIME_SLOTS = [
+    { label: 'Ca sáng (08:00 - 10:00)', start: '08:00', end: '10:00' },
+    { label: 'Ca chiều (14:00 - 16:00)', start: '14:00', end: '16:00' },
+    { label: 'Ca tối (18:00 - 20:00)', start: '18:00', end: '20:00' },
+    { label: 'Ca tối 2 (20:00 - 22:00)', start: '20:00', end: '22:00' },
+  ];
 
   // Add Class Modal
   const [showAddModal, setShowAddModal] = useState(false);
@@ -57,9 +77,14 @@ export const ClassesView = () => {
     course_id: '',
     teacher_id: '',
     max_capacity: 25,
-    opening_date: new Date().toISOString().split('T')[0],
-    start_date: new Date().toISOString().split('T')[0],
+    opening_date: toLocalDateStr(new Date()),
+    start_date: toLocalDateStr(new Date()),
     end_date: '',
+    classroom_id: '',
+    days_of_week: [0, 2],
+    start_time: '18:00',
+    end_time: '20:00',
+    slot_name: 'Ca tối (18:00 - 20:00)',
   });
 
   // Edit Class Modal
@@ -72,6 +97,11 @@ export const ClassesView = () => {
     start_date: '',
     end_date: '',
     status: 'OPEN_FOR_ENROLLMENT',
+    classroom_id: '',
+    days_of_week: [],
+    start_time: '',
+    end_time: '',
+    slot_name: '',
   });
 
   // Transfer Class Modal (Requirement 3)
@@ -129,14 +159,16 @@ export const ClassesView = () => {
 
   const loadData = async () => {
     try {
-      const [resCls, resTea, resCou] = await Promise.all([
+      const [resCls, resTea, resCou, resRooms] = await Promise.all([
         classesApi.list(isTeacher ? { my_classes: true, q: searchTerm, status: statusFilter || undefined } : searchTerm, statusFilter || undefined),
         teachersApi.list().catch(() => ({ data: [] })),
         coursesApi.list('', true).catch(() => ({ data: [] })),
+        classroomsApi.list().catch(() => ({ data: [] })),
       ]);
       setClasses(resCls.data || []);
       setTeachers(resTea.data || []);
       setCourses(resCou.data || []);
+      setClassrooms(resRooms.data || []);
     } catch (e) {
       console.error(e);
       toast.error('Lỗi tải dữ liệu lớp học: ' + e.message);
@@ -164,10 +196,10 @@ export const ClassesView = () => {
     if (!startDateStr || !courseId) return '';
     const selectedCourse = courses.find((c) => String(c.id) === String(courseId));
     const weeks = selectedCourse?.duration_weeks || 12;
-    const date = new Date(startDateStr);
+    const date = new Date(startDateStr + 'T00:00:00');
     if (isNaN(date.getTime())) return '';
     date.setDate(date.getDate() + weeks * 7);
-    return date.toISOString().split('T')[0];
+    return toLocalDateStr(date);
   };
 
   const getCourseDurationWeeks = (courseId) => {
@@ -210,7 +242,7 @@ export const ClassesView = () => {
       toast.warning('Vui lòng nhập đầy đủ mã lớp và chọn khóa học.');
       return;
     }
-    const today = new Date().toISOString().split('T')[0];
+    const today = toLocalDateStr(new Date());
     const opening = newClass.opening_date || newClass.start_date;
     if (opening && opening < today) {
       toast.error('Thời gian mở lớp không hợp lệ. Thời gian mở lớp không được nằm trong quá khứ.');
@@ -229,6 +261,11 @@ export const ClassesView = () => {
         opening_date: opening || null,
         start_date: newClass.start_date || null,
         end_date: newClass.end_date || null,
+        classroom_id: newClass.classroom_id ? Number(newClass.classroom_id) : null,
+        days_of_week: newClass.days_of_week && newClass.days_of_week.length > 0 ? newClass.days_of_week : null,
+        start_time: newClass.start_time || null,
+        end_time: newClass.end_time || null,
+        slot_name: newClass.slot_name || null,
       });
       toast.success('Đã tạo lớp học mới thành công!');
       setShowAddModal(false);
@@ -237,9 +274,14 @@ export const ClassesView = () => {
         course_id: courses[0]?.id || '',
         teacher_id: '',
         max_capacity: 25,
-        opening_date: new Date().toISOString().split('T')[0],
-        start_date: new Date().toISOString().split('T')[0],
+        opening_date: toLocalDateStr(new Date()),
+        start_date: toLocalDateStr(new Date()),
         end_date: '',
+        classroom_id: '',
+        days_of_week: [0, 2],
+        start_time: '18:00',
+        end_time: '20:00',
+        slot_name: 'Ca tối (18:00 - 20:00)',
       });
       loadData();
     } catch (e) {
@@ -256,13 +298,18 @@ export const ClassesView = () => {
       start_date: cls.start_date || '',
       end_date: cls.end_date || '',
       status: cls.status,
+      classroom_id: cls.classroom_id || '',
+      days_of_week: cls.days_of_week || [],
+      start_time: cls.start_time || '18:00',
+      end_time: cls.end_time || '20:00',
+      slot_name: cls.slot_name || 'Ca tối (18:00 - 20:00)',
     });
     setShowEditModal(true);
   };
 
   const handleUpdateClass = async (e) => {
     e.preventDefault();
-    const today = new Date().toISOString().split('T')[0];
+    const today = toLocalDateStr(new Date());
     if (editForm.opening_date && editForm.opening_date < today) {
       toast.error('Thời gian mở lớp không hợp lệ. Thời gian mở lớp không được nằm trong quá khứ.');
       return;
@@ -279,6 +326,11 @@ export const ClassesView = () => {
         start_date: editForm.start_date || null,
         end_date: editForm.end_date || null,
         status: editForm.status,
+        classroom_id: editForm.classroom_id ? Number(editForm.classroom_id) : null,
+        days_of_week: editForm.days_of_week && editForm.days_of_week.length > 0 ? editForm.days_of_week : null,
+        start_time: editForm.start_time || null,
+        end_time: editForm.end_time || null,
+        slot_name: editForm.slot_name || null,
       });
       toast.success('Cập nhật lớp học thành công!');
       setShowEditModal(false);
@@ -827,9 +879,17 @@ export const ClassesView = () => {
                       {/* Course */}
                       <td className="p-4">
                         <div className="font-bold text-slate-900 text-xs">{cls.course_title}</div>
-                        <span className="inline-block text-[10px] bg-indigo-50 text-indigo-700 font-bold px-2 py-0.5 rounded-md mt-0.5 border border-indigo-100/60">
-                          {cls.target_level}
-                        </span>
+                        <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
+                          <span className="inline-block text-[10px] bg-indigo-50 text-indigo-700 font-bold px-2 py-0.5 rounded-md border border-indigo-100/60">
+                            {cls.target_level}
+                          </span>
+                          {cls.schedule_summary && (
+                            <span className="inline-flex items-center gap-1 text-[10px] bg-indigo-50/70 text-indigo-800 font-medium px-2 py-0.5 rounded-md border border-indigo-100">
+                              <Clock className="w-3 h-3 text-indigo-500 shrink-0" />
+                              <span>{cls.schedule_summary}</span>
+                            </span>
+                          )}
+                        </div>
                       </td>
 
                       {/* Capacity Bar */}
@@ -1226,7 +1286,7 @@ export const ClassesView = () => {
                   <input
                     type="date"
                     required
-                    min={new Date().toISOString().split('T')[0]}
+                    min={toLocalDateStr(new Date())}
                     value={newClass.opening_date}
                     onChange={(e) => setNewClass({ ...newClass, opening_date: e.target.value })}
                     className="w-full border border-slate-300 p-2.5 rounded-xl font-medium outline-hidden focus:border-indigo-600"
@@ -1238,7 +1298,7 @@ export const ClassesView = () => {
                   <input
                     type="date"
                     required
-                    min={newClass.opening_date || new Date().toISOString().split('T')[0]}
+                    min={newClass.opening_date || toLocalDateStr(new Date())}
                     value={newClass.start_date}
                     onChange={(e) => handleNewClassStartDateChange(e.target.value)}
                     className="w-full border border-slate-300 p-2.5 rounded-xl font-medium outline-hidden focus:border-indigo-600"
@@ -1261,6 +1321,92 @@ export const ClassesView = () => {
                     title="Ngày kết thúc được tự động tính dựa theo số tuần của khóa học"
                     className="w-full border border-slate-200 bg-slate-50/80 p-2.5 rounded-xl font-medium text-slate-600 cursor-not-allowed outline-hidden"
                   />
+                </div>
+              </div>
+
+              {/* Cấu hình lịch học định kỳ tự động */}
+              <div className="bg-slate-50/80 border border-slate-200/90 rounded-2xl p-3.5 space-y-3">
+                <div className="flex items-center gap-1.5 text-slate-800 font-bold">
+                  <Clock className="w-4 h-4 text-indigo-600" />
+                  <span>Thời khóa biểu lớp học (Tự động sinh buổi học)</span>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="font-bold text-slate-700 block mb-1">Phòng học:</label>
+                    <select
+                      value={newClass.classroom_id}
+                      onChange={(e) => setNewClass({ ...newClass, classroom_id: e.target.value })}
+                      className="w-full border border-slate-300 p-2 rounded-xl bg-white font-medium outline-hidden focus:border-indigo-600 text-xs"
+                    >
+                      <option value="">-- Chọn phòng học --</option>
+                      {classrooms.map((r) => (
+                        <option key={r.id} value={r.id}>
+                          {r.room_code} (Sức chứa: {r.capacity})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="font-bold text-slate-700 block mb-1">Ca học:</label>
+                    <select
+                      value={newClass.slot_name}
+                      onChange={(e) => {
+                        const slot = TIME_SLOTS.find(s => s.label === e.target.value);
+                        if (slot) {
+                          setNewClass({
+                            ...newClass,
+                            slot_name: slot.label,
+                            start_time: slot.start,
+                            end_time: slot.end,
+                          });
+                        }
+                      }}
+                      className="w-full border border-slate-300 p-2 rounded-xl bg-white font-medium outline-hidden focus:border-indigo-600 text-xs"
+                    >
+                      {TIME_SLOTS.map((slot) => (
+                        <option key={slot.label} value={slot.label}>
+                          {slot.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="font-bold text-slate-700 block mb-1">Các thứ học trong tuần:</label>
+                  <div className="flex flex-wrap gap-1.5">
+                    {[
+                      { val: 0, label: 'Thứ 2' },
+                      { val: 1, label: 'Thứ 3' },
+                      { val: 2, label: 'Thứ 4' },
+                      { val: 3, label: 'Thứ 5' },
+                      { val: 4, label: 'Thứ 6' },
+                      { val: 5, label: 'Thứ 7' },
+                      { val: 6, label: 'Chủ nhật' },
+                    ].map((d) => {
+                      const isChecked = (newClass.days_of_week || []).includes(d.val);
+                      return (
+                        <button
+                          key={d.val}
+                          type="button"
+                          onClick={() => {
+                            const cur = newClass.days_of_week || [];
+                            const next = isChecked ? cur.filter(x => x !== d.val) : [...cur, d.val].sort();
+                            setNewClass({ ...newClass, days_of_week: next });
+                          }}
+                          className={`px-2.5 py-1 rounded-lg text-xs font-bold transition cursor-pointer border ${
+                            isChecked
+                              ? 'bg-indigo-600 text-white border-indigo-600 shadow-2xs'
+                              : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
+                          }`}
+                        >
+                          {d.label}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
               </div>
 
@@ -1364,7 +1510,7 @@ export const ClassesView = () => {
                   <label className="font-bold text-slate-700 block mb-1">Thời gian mở lớp:</label>
                   <input
                     type="date"
-                    min={new Date().toISOString().split('T')[0]}
+                    min={toLocalDateStr(new Date())}
                     value={editForm.opening_date}
                     onChange={(e) => setEditForm({ ...editForm, opening_date: e.target.value })}
                     className="w-full border border-slate-300 p-2.5 rounded-xl font-medium outline-hidden focus:border-indigo-600"
@@ -1375,7 +1521,7 @@ export const ClassesView = () => {
                   <label className="font-bold text-slate-700 block mb-1">Ngày bắt đầu học:</label>
                   <input
                     type="date"
-                    min={editForm.opening_date || new Date().toISOString().split('T')[0]}
+                    min={editForm.opening_date || toLocalDateStr(new Date())}
                     value={editForm.start_date}
                     onChange={(e) => handleEditStartDateChange(e.target.value)}
                     className="w-full border border-slate-300 p-2.5 rounded-xl font-medium outline-hidden focus:border-indigo-600"
@@ -1397,6 +1543,93 @@ export const ClassesView = () => {
                     onChange={(e) => setEditForm({ ...editForm, end_date: e.target.value })}
                     className="w-full border border-slate-300 p-2.5 rounded-xl font-medium outline-hidden focus:border-indigo-600"
                   />
+                </div>
+              </div>
+
+              {/* Cấu hình đồng bộ lịch học lớp */}
+              <div className="bg-slate-50/80 border border-slate-200/90 rounded-2xl p-3.5 space-y-3">
+                <div className="flex items-center gap-1.5 text-slate-800 font-bold">
+                  <Clock className="w-4 h-4 text-indigo-600" />
+                  <span>Đồng bộ Thời khóa biểu lớp (Buổi học tương lai)</span>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="font-bold text-slate-700 block mb-1">Phòng học:</label>
+                    <select
+                      value={editForm.classroom_id || ''}
+                      onChange={(e) => setEditForm({ ...editForm, classroom_id: e.target.value })}
+                      className="w-full border border-slate-300 p-2 rounded-xl bg-white font-medium outline-hidden focus:border-indigo-600 text-xs"
+                    >
+                      <option value="">-- Giữ nguyên hoặc chọn phòng --</option>
+                      {classrooms.map((r) => (
+                        <option key={r.id} value={r.id}>
+                          {r.room_code} (Sức chứa: {r.capacity})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="font-bold text-slate-700 block mb-1">Ca học:</label>
+                    <select
+                      value={editForm.slot_name || ''}
+                      onChange={(e) => {
+                        const slot = TIME_SLOTS.find(s => s.label === e.target.value);
+                        if (slot) {
+                          setEditForm({
+                            ...editForm,
+                            slot_name: slot.label,
+                            start_time: slot.start,
+                            end_time: slot.end,
+                          });
+                        }
+                      }}
+                      className="w-full border border-slate-300 p-2 rounded-xl bg-white font-medium outline-hidden focus:border-indigo-600 text-xs"
+                    >
+                      <option value="">-- Giữ nguyên hoặc chọn ca --</option>
+                      {TIME_SLOTS.map((slot) => (
+                        <option key={slot.label} value={slot.label}>
+                          {slot.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="font-bold text-slate-700 block mb-1">Các thứ học trong tuần:</label>
+                  <div className="flex flex-wrap gap-1.5">
+                    {[
+                      { val: 0, label: 'Thứ 2' },
+                      { val: 1, label: 'Thứ 3' },
+                      { val: 2, label: 'Thứ 4' },
+                      { val: 3, label: 'Thứ 5' },
+                      { val: 4, label: 'Thứ 6' },
+                      { val: 5, label: 'Thứ 7' },
+                      { val: 6, label: 'Chủ nhật' },
+                    ].map((d) => {
+                      const isChecked = (editForm.days_of_week || []).includes(d.val);
+                      return (
+                        <button
+                          key={d.val}
+                          type="button"
+                          onClick={() => {
+                            const cur = editForm.days_of_week || [];
+                            const next = isChecked ? cur.filter(x => x !== d.val) : [...cur, d.val].sort();
+                            setEditForm({ ...editForm, days_of_week: next });
+                          }}
+                          className={`px-2.5 py-1 rounded-lg text-xs font-bold transition cursor-pointer border ${
+                            isChecked
+                              ? 'bg-indigo-600 text-white border-indigo-600 shadow-2xs'
+                              : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
+                          }`}
+                        >
+                          {d.label}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
               </div>
 

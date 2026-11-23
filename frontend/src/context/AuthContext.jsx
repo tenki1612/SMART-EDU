@@ -1,23 +1,68 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
-import { authApi } from '../services/api';
+import { authApi, setApiAuthState } from '../services/api';
+
+export const AUTH_STATES = {
+    AUTHENTICATED: 'AUTHENTICATED',
+    UNAUTHENTICATED: 'UNAUTHENTICATED',
+    VERIFYING: 'VERIFYING',
+    TEMPORARILY_UNAVAILABLE: 'TEMPORARILY_UNAVAILABLE',
+};
 
 const AuthContext = createContext(undefined);
 
 export const AuthProvider = ({ children }) => {
     const [user, setUser] = useState(null);
     const [token, setToken] = useState(localStorage.getItem('token'));
-    const [isLoading, setIsLoading] = useState(true);
+    const [authState, setAuthState] = useState(
+        token ? AUTH_STATES.VERIFYING : AUTH_STATES.UNAUTHENTICATED
+    );
+    const [isLoading, setIsLoading] = useState(Boolean(token));
+    const [lastError, setLastError] = useState(null);
+
+    const handleUnauthenticated = () => {
+        localStorage.removeItem('token');
+        localStorage.removeItem('user');
+        setToken(null);
+        setUser(null);
+        setAuthState(AUTH_STATES.UNAUTHENTICATED);
+    };
 
     const fetchCurrentUser = async () => {
+        const storedToken = localStorage.getItem('token') || token;
+        if (!storedToken) {
+            setUser(null);
+            setAuthState(AUTH_STATES.UNAUTHENTICATED);
+            setIsLoading(false);
+            return;
+        }
+
+        setAuthState(AUTH_STATES.VERIFYING);
+        setIsLoading(true);
+        setLastError(null);
+
         try {
             const res = await authApi.getMe();
             if (res.success && res.data) {
                 setUser(res.data);
+                setAuthState(AUTH_STATES.AUTHENTICATED);
             } else {
-                logout();
+                handleUnauthenticated();
             }
         } catch (err) {
-            logout();
+            const status = err.status || err.response?.status;
+            setLastError(err);
+
+            if (status === 401) {
+                // Token expired, revoked, or missing/invalid tv claim (BUG-073)
+                handleUnauthenticated();
+            } else if (status === 403) {
+                // BUG-074: 403 Forbidden is a permission check, not session expiration
+                // Do NOT logout user; maintain authenticated state for valid session
+                setAuthState(AUTH_STATES.AUTHENTICATED);
+            } else {
+                // BUG-074: 5xx, network error, timeout -> preserve token and mark TEMPORARILY_UNAVAILABLE
+                setAuthState(AUTH_STATES.TEMPORARILY_UNAVAILABLE);
+            }
         } finally {
             setIsLoading(false);
         }
@@ -27,9 +72,26 @@ export const AuthProvider = ({ children }) => {
         if (token) {
             fetchCurrentUser();
         } else {
+            setAuthState(AUTH_STATES.UNAUTHENTICATED);
             setIsLoading(false);
         }
     }, [token]);
+
+    // Synchronize API client privileged-write gate with current authState
+    useEffect(() => {
+        setApiAuthState(authState);
+    }, [authState]);
+
+    // Global listener for 401 events dispatched by api interceptor
+    useEffect(() => {
+        const handleUnauthorizedEvent = () => {
+            handleUnauthenticated();
+        };
+        if (typeof window !== 'undefined') {
+            window.addEventListener('auth:unauthorized', handleUnauthorizedEvent);
+            return () => window.removeEventListener('auth:unauthorized', handleUnauthorizedEvent);
+        }
+    }, []);
 
     const login = async (username, password) => {
         const res = await authApi.login(username, password);
@@ -48,6 +110,7 @@ export const AuthProvider = ({ children }) => {
                 avatar_url: avatar_url || null,
                 is_active: true,
             });
+            setAuthState(AUTH_STATES.AUTHENTICATED);
             try {
                 const url = new URL(window.location.href);
                 url.searchParams.set('tab', 'dashboard');
@@ -76,6 +139,7 @@ export const AuthProvider = ({ children }) => {
                 avatar_url: avatar_url || null,
                 is_active: true,
             });
+            setAuthState(AUTH_STATES.AUTHENTICATED);
             try {
                 const url = new URL(window.location.href);
                 url.searchParams.set('tab', 'dashboard');
@@ -95,12 +159,31 @@ export const AuthProvider = ({ children }) => {
         await fetchCurrentUser();
     };
 
-    const logout = () => {
+    // Logout flow adhering to D-01 & Section 7.5:
+    // When token exists, call server endpoint to increment token_version across all devices.
+    const logout = async () => {
+        const currentToken = localStorage.getItem('token') || token;
+        let serverRevoked = false;
+
+        if (currentToken) {
+            try {
+                await authApi.logout();
+                serverRevoked = true;
+            } catch (e) {
+                // Server unavailable or network error: log warning, but do NOT block user local logout
+                console.warn('Server logout unreachable or failed. Revocation unconfirmed on server.', e);
+                serverRevoked = false;
+            }
+        }
+
+        // Clean local session state
         localStorage.removeItem('token');
         sessionStorage.setItem('just_logged_out', 'true');
         sessionStorage.removeItem('just_logged_in');
         setToken(null);
         setUser(null);
+        setAuthState(AUTH_STATES.UNAUTHENTICATED);
+
         try {
             const url = new URL(window.location.href);
             url.searchParams.delete('tab');
@@ -108,10 +191,12 @@ export const AuthProvider = ({ children }) => {
         } catch (e) {
             // ignore
         }
+
+        return { success: true, serverRevoked };
     };
 
     const hasRole = (roles) => {
-        if (!user) return false;
+        if (!user || authState !== AUTH_STATES.AUTHENTICATED) return false;
         return roles.includes(user.role);
     };
 
@@ -120,7 +205,13 @@ export const AuthProvider = ({ children }) => {
             value={{
                 user,
                 token,
-                isLoading,
+                authState,
+                isAuthenticated: authState === AUTH_STATES.AUTHENTICATED,
+                isVerifying: authState === AUTH_STATES.VERIFYING,
+                isUnavailable: authState === AUTH_STATES.TEMPORARILY_UNAVAILABLE,
+                isLoading: authState === AUTH_STATES.VERIFYING || isLoading,
+                lastError,
+                retryAuth: fetchCurrentUser,
                 login,
                 register,
                 updateUserProfile,

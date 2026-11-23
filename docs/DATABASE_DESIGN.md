@@ -37,9 +37,7 @@ Tài liệu này chuẩn hóa toàn bộ kiến trúc Cơ sở dữ liệu quan 
 
 ---
 
-## 3. SƠ ĐỒ THỰC THỂ LIÊN KẾT TOÀN DIỆN (MERMAID ERD & PLANTUML)
-
-> Xem file lược đồ PlantUML hoàn chỉnh tại: [`docs/DATABASE_SCHEMA.puml`](./DATABASE_SCHEMA.puml)
+## 3. SƠ ĐỒ THỰC THỂ LIÊN KẾT TOÀN DIỆN (MERMAID ERD)
 
 ```mermaid
 erDiagram
@@ -645,6 +643,45 @@ npx prisma db pull
 # Sinh bộ TypeScript/JavaScript Client an toàn
 npx prisma generate
 ```
+
+
+---
+
+## 7. QUY CHUẨN AN TOÀN DỮ LIỆU & CƠ CHẾ BẢO VỆ MÔI TRƯỜNG (PHASE 3.1 DATA SAFETY POLICY)
+
+### 7.1. Định danh Nguồn Dữ liệu Chuẩn (Canonical Data Source - DEC-01)
+- **DEC-01:** PostgreSQL được xác định là nguồn dữ liệu chuẩn (Canonical Data Source) của hệ thống.
+- **Hiện trạng:** Môi trường PostgreSQL canonical thực tế **chưa được xác định/thẩm định** (chưa có thông tin máy chủ, cluster và credential chính thức được phê duyệt).
+- **Quy tắc thực thi:** 
+  - Nghiêm cấm giả định bất kỳ kết nối PostgreSQL nào có sẵn là môi trường đã duyệt.
+  - Mọi thao tác di chuyển dữ liệu (Migration) hoặc đồng bộ dữ liệu (Sync) đều **bị khóa mặc định (FAIL-CLOSED)** cho đến khi môi trường PostgreSQL canonical được định danh và xác nhận bằng văn bản bởi chủ dự án (`CANONICAL_POSTGRES_VERIFIED=1`).
+
+### 7.2. Bảo tồn Dữ liệu Di sản (Legacy Data Preservation - DEC-02)
+- **DEC-02:** Bảo tồn nguyên trạng toàn bộ 12 bảng tiếng Anh di sản và toàn bộ bản ghi dữ liệu hiện hữu.
+- **Quy tắc an toàn:**
+  - Nghiêm cấm tuyệt đối các câu lệnh phá hủy: `TRUNCATE TABLE ... CASCADE`, `DELETE FROM`, `DROP TABLE` hoặc thay đổi schema làm mất dữ liệu trên 12 bảng được bảo vệ.
+  - File CSDL SQLite vật lý `backend/language_center.db` được định danh là tài sản dữ liệu được bảo vệ nghiêm ngặt (`PROTECTED_SQLITE_NAMES`), không được ghi đè hoặc xóa sạch bởi các tác vụ reverse sync.
+
+### 7.3. Bộ Chốt An toàn Kiểm thử (QA Safety Guard - BUG-059 Fail-Closed Architecture)
+Module `backend/qa_data/safety_guard.py` hoạt động theo kiến trúc Fail-Closed tuyệt đối:
+1. **Chặn cấu hình rỗng/thiếu:** Bất kỳ `DATABASE_URL` nào rỗng, thiếu hoặc chỉ chứa khoảng trắng đều lập tức kích hoạt `RuntimeError`.
+2. **Chặn Scheme lạ:** Chỉ chấp nhận `sqlite` hoặc `postgresql`/`postgres`. Mọi scheme khác (mysql, redis, oracle,...) đều bị từ chối.
+3. **Phân giải đường dẫn tuyệt đối (Canonical Path Resolution):** Mọi đường dẫn SQLite (dù là tương đối như `./backend/../backend/language_center.db` hay URL `sqlite:///...`) đều được chuẩn hóa qua `Path.resolve()`. Nếu trỏ tới `language_center.db` hoặc danh sách CSDL được bảo vệ, tác vụ phá hủy sẽ bị chặn đứng ngay lập tức.
+4. **Từ chối khớp chuỗi con lỏng lẻo:** Tên cơ sở dữ liệu chứa từ khóa `test`, `dev`, `qa` **không** được coi là an toàn nếu không nằm trong danh sách máy chủ và database được phê duyệt cụ thể:
+   - `ALLOWED_POSTGRES_TEST_HOSTS = {"127.0.0.1", "localhost"}`
+   - `ALLOWED_POSTGRES_TEST_DATABASES = {"language_center_test", "smart_edu_qa_test"}`
+5. **Yêu cầu cờ xác nhận chủ động:** Mọi thao tác phá hủy (destructive operations) trên PostgreSQL test bắt buộc phải có cờ môi trường `SMART_EDU_TEST_DB=1` hoặc `TESTING=1`.
+6. **Ẩn thông tin nhạy cảm (Credential Redaction):** Mọi URL, log, lỗi, exception hiển thị ra màn hình hoặc ghi log đều phải đi qua `redact_database_url` để che mật khẩu dạng `user:***@host`.
+
+### 7.4. Quy chuẩn An toàn Di chuyển Dữ liệu (Migration Safety - BUG-057)
+- **Loại bỏ hoàn toàn TRUNCATE CASCADE:** Script di chuyển dữ liệu (`backend/migrate_sqlite_to_pg.py`) đã loại bỏ hoàn toàn các lệnh `TRUNCATE TABLE ... CASCADE` và loại bỏ cơ chế nuốt lỗi (`except Exception: pass`).
+- **Giao dịch và Rollback an toàn:** Mọi thao tác ghi dữ liệu sang PostgreSQL phải nằm trong một transaction (`pg_engine.begin()`). Khi gặp bất kỳ lỗi nào, toàn bộ giao dịch phải được rollback và ném lỗi rõ ràng, không nuốt ngoại lệ.
+- **Khóa thực thi mặc định:** Script migration bị khóa khi `CANONICAL_POSTGRES_VERIFIED` chưa được bật.
+
+### 7.5. Quy chuẩn An toàn Đồng bộ Dữ liệu (Synchronization Safety - BUG-061 & BUG-066)
+- **Loại bỏ mật khẩu mã hóa cứng:** Loại bỏ toàn bộ chuỗi kết nối chứa mật khẩu plaintext trong các file mã nguồn `sync_to_postgres.py`, `sync_from_postgres.py`, `sync_pg_to_sqlite.py`.
+- **Cấm xóa sạch bảng khi đồng bộ:** Loại bỏ hoàn toàn các câu lệnh `TRUNCATE CASCADE` và `DELETE FROM "{table}"` trong toàn bộ các công cụ sync.
+- **Bảo vệ `language_center.db` (BUG-066):** Ngăn chặn tuyệt đối việc đồng bộ ngược từ PostgreSQL ghi đè hoặc xóa dữ liệu của `backend/language_center.db`.
 
 ---
 *Tài liệu được cập nhật tự động và thẩm định đồng bộ theo mã nguồn hệ thống SMART-EDU LMS.*

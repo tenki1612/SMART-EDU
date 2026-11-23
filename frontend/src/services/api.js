@@ -1,5 +1,23 @@
 import axios from 'axios';
 
+export const AUTH_STATES = {
+    AUTHENTICATED: 'AUTHENTICATED',
+    UNAUTHENTICATED: 'UNAUTHENTICATED',
+    VERIFYING: 'VERIFYING',
+    TEMPORARILY_UNAVAILABLE: 'TEMPORARILY_UNAVAILABLE',
+};
+
+// Initial state based on stored token
+let currentAuthState = (typeof localStorage !== 'undefined' && localStorage.getItem('token'))
+    ? AUTH_STATES.VERIFYING
+    : AUTH_STATES.UNAUTHENTICATED;
+
+export const setApiAuthState = (state) => {
+    currentAuthState = state;
+};
+
+export const getApiAuthState = () => currentAuthState;
+
 export const apiClient = axios.create({
     baseURL: import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000/api/v1',
     headers: {
@@ -7,38 +25,156 @@ export const apiClient = axios.create({
     },
 });
 
-// Request Interceptor: Attach JWT Token
+// Mutation classification helpers
+const PUBLIC_MUTATION_PATHS = [
+    '/auth/login',
+    '/auth/register',
+    '/auth/forgot-password',
+    '/auth/reset-password',
+];
+
+export const isPublicMutation = (url) => {
+    if (!url) return false;
+    return PUBLIC_MUTATION_PATHS.some((path) => url.includes(path));
+};
+
+export const isMutationMethod = (method) => {
+    if (!method) return false;
+    const m = method.toLowerCase();
+    return m === 'post' || m === 'put' || m === 'patch' || m === 'delete';
+};
+
+export const isPrivilegedMutation = (method, url) => {
+    if (!isMutationMethod(method) || !url) return false;
+    const cleanUrl = url.split('?')[0];
+    if (isPublicMutation(cleanUrl)) return false;
+
+    // Self-service actions by regular authenticated users
+    if (cleanUrl === '/auth/logout') return false;
+    if (cleanUrl === '/accounts/change-password') return false;
+    if (cleanUrl.startsWith('/accounts/me')) return false;
+    if (cleanUrl === '/enrollments/' && method.toLowerCase() === 'post') return false;
+    if (/^\/enrollments\/\d+\/cancel$/.test(cleanUrl)) return false;
+    if (cleanUrl === '/classes/transfer-requests' && method.toLowerCase() === 'post') return false;
+    if (cleanUrl === '/progression/request' || cleanUrl === '/progression/register-next') return false;
+    if (/^\/progression\/\d+\/cancel$/.test(cleanUrl)) return false;
+    if (cleanUrl === '/tickets/' && method.toLowerCase() === 'post') return false;
+    if (/^\/tickets\/\d+\/messages$/.test(cleanUrl) && method.toLowerCase() === 'post') return false;
+
+    // All other mutations (Accounts, Courses, Classes, Classrooms, Enrollments approval,
+    // Schedules, Grades, Progression confirmation, Ticket status) are privileged
+    return true;
+};
+
+// Request Interceptor: Attach JWT Token & Enforce Privileged-Write Gate (PHASE 3.4.1.6)
 apiClient.interceptors.request.use((config) => {
-    const token = localStorage.getItem('token');
+    const token = typeof localStorage !== 'undefined' ? localStorage.getItem('token') : null;
     if (token && config.headers) {
         config.headers.Authorization = `Bearer ${token}`;
     }
+
+    const method = config.method;
+    const url = config.url;
+
+    if (isMutationMethod(method)) {
+        // Public endpoints (login, register, forgot-password, reset-password) are always allowed
+        if (isPublicMutation(url)) {
+            return config;
+        }
+
+        // 1. UNAUTHENTICATED: block all protected mutations
+        if (currentAuthState === AUTH_STATES.UNAUTHENTICATED || !token) {
+            const err = new Error('Yêu cầu đăng nhập trước khi thực hiện thao tác này.');
+            err.status = 401;
+            err.code = 'UNAUTHENTICATED_WRITE_BLOCKED';
+            return Promise.reject(err);
+        }
+
+        // 2. VERIFYING or TEMPORARILY_UNAVAILABLE: block privileged writes
+        const isPrivileged = isPrivilegedMutation(method, url);
+        if (isPrivileged && (currentAuthState === AUTH_STATES.VERIFYING || currentAuthState === AUTH_STATES.TEMPORARILY_UNAVAILABLE)) {
+            const err = new Error(
+                'Phiên đăng nhập chưa được xác thực hoặc đang tạm thời gián đoạn. Thao tác ghi có đặc quyền bị từ chối.'
+            );
+            err.status = 403;
+            err.code = 'UNVERIFIED_WRITE_BLOCKED';
+            err.authState = currentAuthState;
+            return Promise.reject(err);
+        }
+
+        // 3. User self-service mutation while unverified / temporarily unavailable
+        if (!isPrivileged && (currentAuthState === AUTH_STATES.VERIFYING || currentAuthState === AUTH_STATES.TEMPORARILY_UNAVAILABLE)) {
+            if (url?.includes('/auth/logout')) {
+                return config;
+            }
+            const err = new Error(
+                'Phiên làm việc đang trong trạng thái chưa xác thực hoặc mất kết nối. Vui lòng thử lại sau.'
+            );
+            err.status = 403;
+            err.code = 'SESSION_NOT_READY';
+            err.authState = currentAuthState;
+            return Promise.reject(err);
+        }
+    }
+
     return config;
 }, (error) => Promise.reject(error));
 
-// Response Interceptor
-apiClient.interceptors.response.use((response) => response, (error) => {
-    const status = error.response?.status;
-    const message = error.response?.data?.detail ||
-        error.response?.data?.message ||
-        'Đã xảy ra lỗi khi kết nối máy chủ.';
+// Response Interceptor: Error classification and bounded retry (BUG-073, BUG-074)
+const MAX_RETRIES = 2;
 
-    // Token hết hạn / không hợp lệ: xóa session và tải lại để về màn hình đăng nhập.
-    if (status === 401) {
-        localStorage.removeItem('token');
-        localStorage.removeItem('user');
-        if (typeof window !== 'undefined') window.location.reload();
+apiClient.interceptors.response.use(
+    (response) => response,
+    async (error) => {
+        const config = error.config;
+        const status = error.status || error.response?.status;
+        const isNetworkOrTimeout = !error.response || error.code === 'ECONNABORTED' || error.message === 'Network Error';
+        const isServerError = Boolean(status && status >= 500 && status < 600);
+
+        // Bounded retry for idempotent GET requests on network failure or 5xx (BUG-074)
+        if (config && config.method?.toLowerCase() === 'get' && (isNetworkOrTimeout || isServerError)) {
+            config._retryCount = config._retryCount || 0;
+            if (config._retryCount < MAX_RETRIES) {
+                config._retryCount += 1;
+                const delayMs = config._retryCount * 500;
+                await new Promise((resolve) => setTimeout(resolve, delayMs));
+                return apiClient(config);
+            }
+        }
+
+        // On server 401: Clear local token and notify AuthContext, avoid infinite reload loop (BUG-074)
+        if (error.response?.status === 401) {
+            localStorage.removeItem('token');
+            localStorage.removeItem('user');
+            if (typeof window !== 'undefined') {
+                window.dispatchEvent(new CustomEvent('auth:unauthorized'));
+            }
+        }
+
+        const message = error.response?.data?.detail ||
+            error.response?.data?.message ||
+            error.message ||
+            'Đã xảy ra lỗi khi kết nối máy chủ.';
+
+        const wrapped = new Error(message);
+        wrapped.status = status;
+        wrapped.response = error.response;
+        wrapped.isNetworkOrTimeout = isNetworkOrTimeout;
+        wrapped.isServerError = isServerError;
+        wrapped.code = error.code;
+        wrapped.authState = error.authState;
+        return Promise.reject(wrapped);
     }
-
-    const wrapped = new Error(message);
-    wrapped.status = status;
-    return Promise.reject(wrapped);
-});
+);
 
 // 1. Auth API
 export const authApi = {
     login: async (username, password) => {
         const res = await apiClient.post('/auth/login', { username, password });
+        return res.data;
+    },
+    logout: async () => {
+        const res = await apiClient.post('/auth/logout');
         return res.data;
     },
     getMe: async () => {
@@ -331,14 +467,29 @@ export const enrollmentsApi = {
 
 // 9. Schedules API
 export const schedulesApi = {
-    list: async (classId, teacherId) => {
-        const res = await apiClient.get('/schedules/', {
-            params: { class_id: classId, teacher_id: teacherId },
-        });
+    list: async (classIdOrParams, teacherId, classroomId, fromDate, toDate) => {
+        let params = {};
+        if (typeof classIdOrParams === 'object' && classIdOrParams !== null) {
+            params = { ...classIdOrParams };
+        } else {
+            params = {
+                class_id: classIdOrParams,
+                teacher_id: teacherId,
+                classroom_id: classroomId,
+                from_date: fromDate,
+                to_date: toDate,
+            };
+        }
+        const res = await apiClient.get('/schedules/', { params });
         return res.data;
     },
-    getPersonal: async () => {
-        const res = await apiClient.get('/schedules/personal');
+    getPersonal: async (params) => {
+        const queryParams = typeof params === 'object' && params !== null ? params : (params ? { class_id: params } : {});
+        const res = await apiClient.get('/schedules/personal', { params: queryParams });
+        return res.data;
+    },
+    syncClassSchedule: async (data) => {
+        const res = await apiClient.post('/schedules/sync', data);
         return res.data;
     },
     create: async (data) => {

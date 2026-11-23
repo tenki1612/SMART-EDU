@@ -1,0 +1,357 @@
+@startuml SMART_EDU_Class_Diagram
+!theme plain
+skinparam linetype ortho
+skinparam roundcorner 5
+skinparam shadowing false
+skinparam classAttributeIconSize 0
+skinparam packageStyle rectangle
+skinparam defaultFontName "Segoe UI", Arial, sans-serif
+skinparam class {
+    BackgroundColor #FFFFFF
+    BorderColor #1E293B
+    ArrowColor #2563EB
+}
+
+title SƠ ĐỒ LỚP HỆ THỐNG SMART-EDU LMS (UML CLASS DIAGRAM - OOAD)
+
+' ==========================================
+' 0. BASE & ENUMERATIONS
+' ==========================================
+package "Core & Common" #F1F5F9 {
+    abstract class BaseEntity {
+        # id : Integer
+        # created_at : DateTime
+        # updated_at : DateTime
+        # is_deleted : Boolean
+        + soft_delete() : void
+        + restore() : void
+    }
+
+    enum RoleEnum <<enumeration>> {
+        ADMIN
+        ACADEMIC_STAFF
+        TEACHER
+        STUDENT
+        PARENT
+    }
+
+    enum ClassStatus <<enumeration>> {
+        PLANNING
+        OPEN_FOR_ENROLLMENT
+        IN_PROGRESS
+        COMPLETED
+        CANCELLED
+    }
+
+    enum GradeResult <<enumeration>> {
+        PASSED
+        FAILED
+        IN_PROGRESS
+        PENDING
+    }
+
+    enum TicketStatus <<enumeration>> {
+        PENDING
+        PROCESSING
+        RESOLVED
+        CLOSED
+        APPROVED
+        REJECTED
+    }
+}
+
+' ==========================================
+' 1. USER & PROFILE DOMAIN
+' ==========================================
+package "User & Authentication Domain" #EFF6FF {
+    class User {
+        - username : String
+        - email : String
+        - full_name : String
+        - hashed_password : String
+        - role : RoleEnum
+        - phone : String
+        - avatar_url : String
+        - is_active : Boolean
+        - failed_login_attempts : Integer
+        - locked_until : DateTime
+        - reset_token : String
+        - reset_token_expires_at : DateTime
+        --
+        + is_locked() : Boolean
+        + verify_password(plain_pwd : String) : Boolean
+        + increment_failed_login() : Integer
+        + reset_failed_login() : void
+        + set_lockout(minutes : Integer) : void
+        + generate_reset_token() : String
+    }
+
+    class Student {
+        - user_id : Integer
+        - student_code : String
+        - date_of_birth : Date
+        - address : String
+        - status : String
+        --
+        + get_learning_history() : List<ClassStudent>
+        + get_grades() : List<GradeRecord>
+        + check_prerequisites(course : Course) : Boolean
+    }
+
+    class Teacher {
+        - user_id : Integer
+        - teacher_code : String
+        - specialization : String
+        - degree : String
+        - status : String
+        --
+        + get_teaching_schedule(from_d : Date, to_d : Date) : List<ScheduleSession>
+        + get_assigned_classes() : List<Class>
+        + can_grade_class(class_id : Integer) : Boolean
+    }
+
+    class ParentStudent {
+        - parent_user_id : Integer
+        - student_id : Integer
+        - relationship_type : String
+        --
+        + verify_guardianship() : Boolean
+        + get_ward_progress() : Object
+    }
+}
+
+' ==========================================
+' 2. ACADEMIC & FACILITY DOMAIN
+' ==========================================
+package "Academic & Facility Domain" #F0FDF4 {
+    class Course {
+        - course_code : String
+        - title : String
+        - description : String
+        - target_level : String
+        - duration_weeks : Integer
+        - tuition_fee : Decimal
+        - is_active : Boolean
+        --
+        + calculate_total_revenue() : Decimal
+        + get_prerequisite_course() : Course
+    }
+
+    class Classroom {
+        - room_code : String
+        - building : String
+        - capacity : Integer
+        - status : String
+        --
+        + is_available(session_date : Date, start_t : String, end_t : String) : Boolean
+        + set_maintenance() : void
+    }
+
+    class Class {
+        - class_code : String
+        - course_id : Integer
+        - teacher_id : Integer
+        - max_capacity : Integer
+        - current_enrolled : Integer
+        - opening_date : Date
+        - start_date : Date
+        - end_date : Date
+        - status : ClassStatus
+        - is_grade_unlocked : Boolean
+        --
+        + has_available_seats() : Boolean
+        + can_enroll(user : User) : Boolean
+        + sync_lifecycle(current_date : Date) : ClassStatus
+        + auto_lock_grades_on_end() : void
+        + is_teacher_assigned(t_id : Integer) : Boolean
+    }
+
+    class ClassStudent {
+        - class_id : Integer
+        - student_id : Integer
+        - enrolled_at : DateTime
+        - status : String
+        --
+        + mark_transferred() : void
+        + mark_dropped() : void
+        + mark_completed() : void
+    }
+}
+
+' ==========================================
+' 3. SCHEDULE & GRADING DOMAIN
+' ==========================================
+package "Schedule & Evaluation Domain" #FEF3C7 {
+    class ScheduleSession {
+        - class_id : Integer
+        - classroom_id : Integer
+        - teacher_id : Integer
+        - session_date : Date
+        - start_time : String
+        - end_time : String
+        - shift_name : String
+        - is_confirmed : Boolean
+        - status : String
+        --
+        + has_conflict_with(other : ScheduleSession) : Boolean
+        + is_upcoming() : Boolean
+        + mark_completed() : void
+    }
+
+    class GradeRecord {
+        - class_id : Integer
+        - student_id : Integer
+        - attendance_score : Float
+        - midterm_score : Float
+        - final_score : Float
+        - total_score : Float
+        - result : GradeResult
+        - is_confirmed : Boolean
+        - notes : String
+        --
+        + calculate_total() : Float
+        + evaluate_result() : GradeResult
+        + lock_score() : void
+        + unlock_score() : void
+        + is_modifiable() : Boolean
+    }
+
+    class GradeLockHistory {
+        - class_id : Integer
+        - action : String
+        - performed_by : Integer
+        - performed_at : DateTime
+        - reason : String
+        --
+        + log_action(actor : User, reason : String) : void
+    }
+}
+
+' ==========================================
+' 4. REGISTRATION & PROGRESSION DOMAIN
+' ==========================================
+package "Enrollment & Progression Domain" #FFFBEB {
+    class EnrollmentRequest {
+        - student_id : Integer
+        - class_id : Integer
+        - request_date : DateTime
+        - status : String
+        - notes : String
+        - rejection_reason : String
+        - reviewed_by : Integer
+        - reviewed_at : DateTime
+        --
+        + approve(reviewer : User) : void
+        + reject(reviewer : User, reason : String) : void
+        + cancel_by_student() : Boolean
+    }
+
+    class CourseProgression {
+        - student_id : Integer
+        - current_course_id : Integer
+        - target_course_id : Integer
+        - status : String
+        - request_date : DateTime
+        - confirmed_by : Integer
+        - confirmed_at : DateTime
+        - notes : String
+        --
+        + verify_eligibility() : Boolean
+        + confirm_advancement(staff : User) : void
+    }
+}
+
+' ==========================================
+' 5. COMMUNICATION & AUDIT DOMAIN
+' ==========================================
+package "Communication & Audit Domain" #FDF2F8 {
+    class Ticket {
+        - ticket_code : String
+        - ticket_type : String
+        - sender_id : Integer
+        - receiver_id : Integer
+        - receiver_role : String
+        - category : String
+        - class_id : Integer
+        - title : String
+        - content : String
+        - status : TicketStatus
+        - deadline_at : DateTime
+        --
+        + can_view(current_user : User) : Boolean
+        + can_reply(current_user : User) : Boolean
+        + is_deadline_exceeded() : Boolean
+        + update_status(new_status : TicketStatus) : void
+    }
+
+    class TicketMessage {
+        - ticket_id : Integer
+        - sender_id : Integer
+        - content : String
+        --
+        + format_message() : Object
+    }
+}
+
+' ==========================================
+' GENERALIZATION (INHERITANCE)
+' ==========================================
+BaseEntity <|-- User
+BaseEntity <|-- Student
+BaseEntity <|-- Teacher
+BaseEntity <|-- ParentStudent
+BaseEntity <|-- Course
+BaseEntity <|-- Classroom
+BaseEntity <|-- Class
+BaseEntity <|-- ClassStudent
+BaseEntity <|-- ScheduleSession
+BaseEntity <|-- GradeRecord
+BaseEntity <|-- GradeLockHistory
+BaseEntity <|-- EnrollmentRequest
+BaseEntity <|-- CourseProgression
+BaseEntity <|-- Ticket
+BaseEntity <|-- TicketMessage
+
+' ==========================================
+' ASSOCIATIONS & MULTIPLICITIES (OOAD)
+' ==========================================
+User "1" *-- "0..1" Student : "chuyên biệt hóa hồ sơ"
+User "1" *-- "0..1" Teacher : "chuyên biệt hóa hồ sơ"
+User "1" o-- "0..*" ParentStudent : "tài khoản phụ huynh"
+Student "1" o-- "0..*" ParentStudent : "học viên được giám hộ"
+
+Course "1" o-- "0..*" Class : "mở lớp giảng dạy"
+Teacher "0..1" --> "0..*" Class : "chủ nhiệm lớp"
+Class "1" *-- "0..*" ClassStudent : "quản lý sĩ số"
+Student "1" o-- "0..*" ClassStudent : "học viên tham gia"
+
+Student "1" --> "0..*" EnrollmentRequest : "nộp đơn"
+Class "1" --> "0..*" EnrollmentRequest : "tiếp nhận"
+User "0..1" --> "0..*" EnrollmentRequest : "học vụ xét duyệt"
+
+Class "1" *-- "0..*" ScheduleSession : "lịch đào tạo"
+Classroom "1" --> "0..*" ScheduleSession : "phòng tổ chức"
+Teacher "1" --> "0..*" ScheduleSession : "phân công đứng lớp"
+
+Class "1" *-- "0..*" GradeRecord : "bảng điểm lớp"
+Student "1" --> "0..*" GradeRecord : "điểm học tập"
+Class "1" *-- "0..*" GradeLockHistory : "nhật ký khóa sổ"
+User "0..1" --> "0..*" GradeLockHistory : "người duyệt mở/khóa"
+
+Student "1" --> "0..*" CourseProgression : "xét duyệt lên khóa"
+Course "1" --> "0..*" CourseProgression : "khóa hoàn thành"
+Course "1" --> "0..*" CourseProgression : "khóa tiếp theo"
+User "0..1" --> "0..*" CourseProgression : "học vụ phê duyệt"
+
+User "1" --> "0..*" Ticket : "người gửi đơn"
+User "0..1" --> "0..*" Ticket : "người nhận chỉ định"
+Class "0..1" --> "0..*" Ticket : "liên quan lớp"
+Ticket "1" *-- "0..*" TicketMessage : "chuỗi trao đổi"
+User "1" --> "0..*" TicketMessage : "người phản hồi"
+
+User ..> RoleEnum : "phân quyền"
+Class ..> ClassStatus : "vòng đời"
+GradeRecord ..> GradeResult : "đánh giá"
+Ticket ..> TicketStatus : "trạng thái"
+
+@enduml

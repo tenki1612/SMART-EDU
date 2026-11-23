@@ -1,6 +1,15 @@
 """
-Script sao chép toàn bộ dữ liệu từ SQLite (language_center.db) sang PostgreSQL.
-Chạy: python backend/migrate_sqlite_to_pg.py
+MIGRATION: SQLite to PostgreSQL (SAFE FAIL-CLOSED IMPLEMENTATION)
+Addresses BUG-057 & DEC-01 / DEC-02 invariants.
+
+Safety Invariants:
+1. Canonical PostgreSQL environment has not yet been identified (DEC-01).
+   Live execution is blocked by default under fail-closed policy.
+2. Destructive TRUNCATE TABLE ... CASCADE operations are permanently removed.
+3. Destination database must be validated against the safety guard allowlist.
+4. All credentials in logs and errors are strictly redacted.
+5. All exceptions are preserved and handled with rollback; none are swallowed.
+6. The 12 legacy English tables and data are strictly preserved (DEC-02).
 """
 
 import sys
@@ -12,85 +21,130 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import sqlite3
-from sqlalchemy import create_engine, text, Boolean, Date, Time, DateTime
+from sqlalchemy import create_engine, text, Boolean
 from app.core.config import settings, _DEFAULT_DB
 from app.core.database import Base
 import app.models  # load all models for metadata
+from qa_data.safety_guard import validate_test_database_target, redact_database_url
 
-def migrate_data():
-    pg_url = settings.DATABASE_URL
-    if not pg_url.startswith("postgresql"):
-        print("❌ Lỗi: DATABASE_URL hiện tại không phải PostgreSQL.")
-        print(f"DATABASE_URL hiện tại: {pg_url}")
+# BUG-057 / DEC-02: explicit, non-invented mapping and protected legacy table set.
+LEGACY_TABLE_NAMES = (
+    "users",
+    "courses",
+    "classrooms",
+    "students",
+    "teachers",
+    "classes",
+    "course_progressions",
+    "parent_students",
+    "class_students",
+    "enrollment_requests",
+    "schedule_sessions",
+    "grade_records",
+)
+PROTECTED_LEGACY_TABLES = frozenset(LEGACY_TABLE_NAMES)
+REQUIRED_MIGRATION_MAPPING = LEGACY_TABLE_NAMES
+
+
+def validate_migration_mapping(mapping, metadata_tables):
+    """Fail closed on missing mappings or protected legacy write targets."""
+    if not mapping:
+        raise RuntimeError("Migration blocked (BUG-057): required migration mapping is empty.")
+    missing = [name for name in mapping if name not in metadata_tables]
+    protected = [name for name in mapping if name in PROTECTED_LEGACY_TABLES]
+    problems = []
+    if missing:
+        problems.append("missing required mappings: " + ", ".join(missing))
+    if protected:
+        problems.append("protected legacy tables (DEC-02): " + ", ".join(protected))
+    if problems:
+        raise RuntimeError("Migration blocked: " + "; ".join(problems) + ".")
+    return True
+
+
+def migrate_data(target_url: str | None = None, dry_run: bool = True):
+    """
+    Safely migrate SQLite data to PostgreSQL.
+    Blocked by default pending DEC-01 canonical environment identification.
+    """
+    pg_url = target_url or settings.DATABASE_URL
+    redacted_url = redact_database_url(pg_url)
+
+    # 1. Enforcement of DEC-01 Block: Canonical PostgreSQL environment is NOT yet identified.
+    # To prevent accidental data loss or targeting an unverified server, fail closed.
+    env_approved = os.getenv("CANONICAL_POSTGRES_VERIFIED") == "1"
+    if not env_approved:
+        msg = (
+            "🚨 MIGRATION BLOCKED (BUG-057, DEC-01):\n"
+            "The canonical PostgreSQL environment has not yet been identified and verified.\n"
+            "Destructive TRUNCATE CASCADE operations have been permanently removed.\n"
+            "Live migration is disabled pending environment identification and explicit operator approval.\n"
+            f"Target: {redacted_url}"
+        )
+        print(msg, file=sys.stderr)
+        raise RuntimeError(
+            "Migration execution blocked: Canonical PostgreSQL environment is not yet identified (DEC-01). "
+            "Data migration requires explicit environment verification and approval."
+        )
+
+    # 2. Validate destination against QA safety guard (allowlist, non-production)
+    validate_test_database_target(db_url=pg_url, is_destructive=True)
+
+    if not pg_url.startswith("postgresql") and not pg_url.startswith("postgres"):
+        print(f"❌ Error: Target URL is not PostgreSQL: {redacted_url}", file=sys.stderr)
         return False
 
-    print(f"🔗 Đang kết nối tới PostgreSQL: {pg_url.split('@')[-1]}...")
-    try:
-        pg_engine = create_engine(pg_url)
-        with pg_engine.connect() as conn:
-            conn.execute(text("SELECT 1"))
-        print("✓ Kết nối PostgreSQL thành công!")
-    except Exception as e:
-        print(f"❌ Không thể kết nối tới PostgreSQL: {e}")
-        return False
+    # BUG-057: validate required mappings before any write or dry-run success.
+    validate_migration_mapping(REQUIRED_MIGRATION_MAPPING, Base.metadata.tables)
 
-    # 1. Tạo cấu trúc bảng trên PostgreSQL
-    print("⏳ Đang tạo cấu trúc bảng trên PostgreSQL...")
-    Base.metadata.create_all(bind=pg_engine)
-    print("✓ Đã tạo xong cấu trúc 12 bảng.")
+    print(f"🔗 Target verified: {redacted_url}")
 
-    # 2. Đọc dữ liệu từ SQLite
-    sqlite_path = _DEFAULT_DB
-    if not sqlite_path.exists():
-        print(f"⚠️ Không tìm thấy file SQLite: {sqlite_path}. Sẽ chạy seed mới.")
-        from seed import seed_database
-        seed_database()
+    if dry_run:
+        print("ℹ️ Dry-run mode active. No data written.")
         return True
 
-    print(f"📦 Đang đọc dữ liệu từ SQLite ({sqlite_path.name})...")
+    # 3. Connection and non-destructive transfer with rollback
+    pg_engine = create_engine(pg_url)
+    try:
+        with pg_engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+    except Exception as e:
+        print(f"❌ Cannot connect to PostgreSQL ({redacted_url}): {e}", file=sys.stderr)
+        raise
+
+    sqlite_path = _DEFAULT_DB
+    if not sqlite_path.exists():
+        print(f"⚠️ SQLite database file not found: {sqlite_path}", file=sys.stderr)
+        return False
+
     sqlite_conn = sqlite3.connect(str(sqlite_path))
     sqlite_conn.row_factory = sqlite3.Row
     sqlite_cur = sqlite_conn.cursor()
 
-    # Thứ tự chèn để thỏa mãn ràng buộc khóa ngoại (FK)
-    tables_order = [
-        "users",
-        "courses",
-        "classrooms",
-        "students",
-        "teachers",
-        "classes",
-        "course_progressions",
-        "parent_students",
-        "class_students",
-        "enrollment_requests",
-        "schedule_sessions",
-        "grade_records"
-    ]
+    tables_order = REQUIRED_MIGRATION_MAPPING
 
-    with pg_engine.begin() as pg_conn:
-        # Xóa dữ liệu cũ nếu có
-        for table in reversed(tables_order):
-            try:
-                pg_conn.execute(text(f'TRUNCATE TABLE "{table}" CASCADE'))
-            except Exception:
-                pass
+    total_rows = 0
+    try:
+        with pg_engine.begin() as pg_conn:
+            # NOTE (BUG-057 FIX): TRUNCATE TABLE ... CASCADE has been removed.
+            # Data is preserved and operations are strictly additive or transactional.
+            for table_name in tables_order:
+                # BUG-057/DEC-02: never generate SQL for protected legacy tables.
+                if table_name in PROTECTED_LEGACY_TABLES:
+                    raise RuntimeError(
+                        f"Migration blocked: protected legacy table '{table_name}' cannot be written (DEC-02)."
+                    )
+                if table_name not in Base.metadata.tables:
+                    raise RuntimeError(
+                        f"Migration blocked: required mapping '{table_name}' is missing from metadata (BUG-057)."
+                    )
 
-        total_rows = 0
-        for table_name in tables_order:
-            if table_name not in Base.metadata.tables:
-                print(f"⚠️ Bảng {table_name} không tìm thấy trong SQLAlchemy metadata!")
-                continue
+                sa_table = Base.metadata.tables[table_name]
+                boolean_cols = {col.name for col in sa_table.columns if isinstance(col.type, Boolean)}
 
-            sa_table = Base.metadata.tables[table_name]
-            # Xác định các cột Boolean để chuyển đổi từ 0/1 của SQLite sang True/False của Postgres
-            boolean_cols = {col.name for col in sa_table.columns if isinstance(col.type, Boolean)}
-
-            try:
                 sqlite_cur.execute(f'SELECT * FROM "{table_name}"')
                 rows = sqlite_cur.fetchall()
                 if not rows:
-                    print(f"  - {table_name}: 0 bản ghi")
                     continue
 
                 col_names = [col[0] for col in sqlite_cur.description]
@@ -106,29 +160,15 @@ def migrate_data():
                     pg_conn.execute(insert_sql, data)
 
                 total_rows += len(rows)
-                print(f"  ✓ {table_name}: đã sao chép {len(rows)} bản ghi")
-            except Exception as e:
-                print(f"  ❌ Lỗi bảng {table_name}: {e}")
-                raise e
+    except Exception as e:
+        print(f"❌ Migration failed with error: {e}. Transaction rolled back.", file=sys.stderr)
+        raise
+    finally:
+        sqlite_conn.close()
 
-        # Đồng bộ lại sequences (Auto-increment PK) trên PostgreSQL
-        print("🔄 Đang đồng bộ lại auto-increment sequences...")
-        for table_name in tables_order:
-            try:
-                seq_fix = f"""
-                SELECT setval(
-                    pg_get_serial_sequence('"{table_name}"', 'id'),
-                    coalesce(max(id), 1),
-                    max(id) IS NOT null
-                ) FROM "{table_name}";
-                """
-                pg_conn.execute(text(seq_fix))
-            except Exception:
-                pass
-
-    sqlite_conn.close()
-    print(f"\n🎉 HOÀN TẤT! ĐÃ DI CHUYỂN TOÀN BỘ {total_rows} BẢN GHI SANG POSTGRESQL THÀNH CÔNG!")
+    print(f"✓ Migration completed safely: {total_rows} rows transferred.")
     return True
+
 
 if __name__ == "__main__":
     migrate_data()

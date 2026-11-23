@@ -276,6 +276,13 @@ class EnrollmentService:
         if req.status != "PENDING":
             raise BusinessException(f"Không thể duyệt yêu cầu có trạng thái '{req.status}'.")
 
+        # BUG-005: Nếu đây là yêu cầu chuyển lớp (được lưu dưới dạng EnrollmentRequest có note [TRANSFER_REQUEST:...]),
+        # BẮT BUỘC phải thực thi quy trình phê duyệt chuyển lớp của ClassService để bảo đảm kiểm tra đầy đủ
+        # điều kiện tiên quyết, lớp nguồn/đích, cập nhật sĩ số hai lớp và chuyển đổi trạng thái học viên.
+        if req.note and req.note.startswith("[TRANSFER_REQUEST:"):
+            from app.modules.classes.service import ClassService
+            return ClassService.approve_transfer_request(db, request_id, staff_user_id)
+
         # BR-01: Kiểm tra điều kiện tiên quyết trước khi duyệt
         is_eligible, prereq_msg = EnrollmentService.check_prerequisite_eligibility(db, req.student_id, req.class_id)
         if not is_eligible:
@@ -342,8 +349,21 @@ class EnrollmentService:
         if req.status != "PENDING":
             raise BusinessException(f"Không thể từ chối yêu cầu có trạng thái '{req.status}'.")
 
+        # BUG-005: Nếu đây là yêu cầu chuyển lớp, ủy quyền sang ClassService.reject_transfer_request
+        if req.note and req.note.startswith("[TRANSFER_REQUEST:"):
+            from app.modules.classes.service import ClassService
+            return ClassService.reject_transfer_request(
+                db=db,
+                request_id=request_id,
+                reviewer_user_id=staff_user_id,
+                rejection_reason=data.rejection_reason
+            )
+
+        if not data.rejection_reason or not data.rejection_reason.strip():
+            raise BusinessException("Vui lòng cung cấp lý do từ chối yêu cầu đăng ký.")
+
         req.status = "REJECTED"
-        req.rejection_reason = data.rejection_reason
+        req.rejection_reason = data.rejection_reason.strip()
         req.reviewed_by = staff_user_id
         req.reviewed_at = datetime.now(timezone.utc)
         db.commit()

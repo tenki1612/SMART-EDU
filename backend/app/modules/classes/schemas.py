@@ -18,6 +18,11 @@ class ClassCreate(BaseModel):
     opening_date: Optional[date] = None # Thời gian mở lớp
     start_date: Optional[date] = None   # Thời gian bắt đầu học thực tế
     end_date: Optional[date] = None
+    classroom_id: Optional[int] = None
+    days_of_week: Optional[List[int]] = None # [0, 2] = T2, T4
+    start_time: Optional[str] = None # "18:00"
+    end_time: Optional[str] = None   # "20:00"
+    slot_name: Optional[str] = None
 
 class ClassUpdate(BaseModel):
     teacher_id: Optional[int] = None
@@ -26,6 +31,11 @@ class ClassUpdate(BaseModel):
     start_date: Optional[date] = None
     end_date: Optional[date] = None
     status: Optional[ClassStatusEnum] = None
+    classroom_id: Optional[int] = None
+    days_of_week: Optional[List[int]] = None
+    start_time: Optional[str] = None
+    end_time: Optional[str] = None
+    slot_name: Optional[str] = None
 
 class ClassRosterStudentItem(BaseModel):
     student_id: int
@@ -52,6 +62,14 @@ class ClassResponse(BaseModel):
     start_date: Optional[date] = None
     end_date: Optional[date] = None
     status: str
+    classroom_id: Optional[int] = None
+    room_code: Optional[str] = None
+    days_of_week: Optional[List[int]] = None
+    start_time: Optional[str] = None
+    end_time: Optional[str] = None
+    slot_name: Optional[str] = None
+    schedule_summary: Optional[str] = None
+    total_sessions: Optional[int] = 0
 
     class Config:
         from_attributes = True
@@ -84,6 +102,9 @@ class ClassTransferRejectRequest(BaseModel):
                 raise ValueError("Lý do từ chối yêu cầu chuyển lớp là bắt buộc.")
             data["reason"] = str(val).strip()
         return data
+
+# Bí danh tương thích ngược cho BUG-005
+TransferRejectRequest = ClassTransferRejectRequest
 
 class ConditionCheckItem(BaseModel):
     code: str

@@ -7,7 +7,7 @@ from app.core.permissions import require_roles, RoleEnum, get_current_user_paylo
 from app.common.response import ApiResponse
 from app.modules.schedules.schemas import (
     ScheduleSessionCreate, ScheduleSessionUpdate, ScheduleSessionResponse,
-    ScheduleRecurringCreate, ConflictCheckRequest, ConflictCheckResponse
+    ScheduleRecurringCreate, ScheduleSyncRequest, ConflictCheckRequest, ConflictCheckResponse
 )
 from app.modules.schedules.service import ScheduleService
 from app.modules.schedules.conflict_checker import ScheduleConflictChecker
@@ -27,7 +27,8 @@ def check_conflicts(
         session_date=data.session_date,
         start_time=data.start_time,
         end_time=data.end_time,
-        exclude_session_id=data.exclude_session_id
+        exclude_session_id=data.exclude_session_id,
+        class_id=data.class_id
     )
     return ApiResponse(
         data=ConflictCheckResponse(
@@ -59,6 +60,30 @@ def create_recurring_schedule(
         message=f"Đã tạo thành công {result['created_count']} buổi học trong khoảng {result['start_date']} đến {result['end_date']}"
     )
 
+@router.post("/sync", summary="Đồng bộ thời khóa biểu của lớp học")
+def sync_class_schedule(
+    data: ScheduleSyncRequest,
+    db: Session = Depends(get_db),
+    _ = Depends(require_roles([RoleEnum.ADMIN, RoleEnum.ACADEMIC_STAFF]))
+):
+    result = ScheduleService.sync_class_schedule(
+        db=db,
+        class_id=data.class_id,
+        teacher_id=data.teacher_id,
+        classroom_id=data.classroom_id,
+        days_of_week=data.days_of_week,
+        start_time=data.start_time,
+        end_time=data.end_time,
+        slot_name=data.slot_name,
+        start_date=data.start_date,
+        end_date=data.end_date,
+        is_confirmed=data.is_confirmed
+    )
+    return ApiResponse(
+        data=result,
+        message=f"Đồng bộ thời khóa biểu thành công ({result['updated_count']} cập nhật, {result['created_count']} tạo mới)"
+    )
+
 @router.put("/{session_id}", response_model=ApiResponse[ScheduleSessionResponse], summary="FR-62: Cập nhật/Điều chỉnh thời khóa biểu")
 def update_schedule_session(
     session_id: int,
@@ -73,6 +98,7 @@ def update_schedule_session(
 def list_schedules(
     class_id: Optional[int] = Query(None, description="Lọc theo mã lớp"),
     teacher_id: Optional[int] = Query(None, description="Lọc theo giảng viên"),
+    classroom_id: Optional[int] = Query(None, description="Lọc theo phòng học"),
     from_date: Optional[date] = Query(None, description="Từ ngày"),
     to_date: Optional[date] = Query(None, description="Đến ngày"),
     db: Session = Depends(get_db),
@@ -85,14 +111,21 @@ def list_schedules(
         teacher = db.query(Teacher).filter(Teacher.user_id == user_id, Teacher.is_deleted == False).first()
         if not teacher:
             return ApiResponse(data=[], message="Chưa tìm thấy hồ sơ giảng viên")
-        teacher_id = teacher.id
+        sessions = ScheduleService.get_personal_schedule(
+            db, user_id=user_id, role=RoleEnum.TEACHER.value, class_id=class_id, from_date=from_date, to_date=to_date
+        )
+        return ApiResponse(data=sessions, message="Lịch giảng dạy của giảng viên")
     elif payload and payload.get("role") in [RoleEnum.STUDENT.value, RoleEnum.PARENT.value]:
         user_id = int(payload.get("sub", 0)) if "sub" in payload else payload.get("user_id")
         role = payload.get("role")
-        sessions = ScheduleService.get_personal_schedule(db, user_id=user_id, role=role)
+        sessions = ScheduleService.get_personal_schedule(
+            db, user_id=user_id, role=role, class_id=class_id, from_date=from_date, to_date=to_date
+        )
         return ApiResponse(data=sessions, message="Thời khóa biểu cá nhân")
 
-    sessions = ScheduleService.list_sessions(db, class_id=class_id, teacher_id=teacher_id, from_date=from_date, to_date=to_date)
+    sessions = ScheduleService.list_sessions(
+        db, class_id=class_id, teacher_id=teacher_id, classroom_id=classroom_id, from_date=from_date, to_date=to_date
+    )
     return ApiResponse(data=sessions, message="Thời khóa biểu")
 
 @router.patch("/classes/{class_id}/confirm", response_model=ApiResponse[bool], summary="FR-66: Xác nhận thời khóa biểu chính thức")
@@ -124,11 +157,16 @@ def delete_session(
 
 @router.get("/personal", response_model=ApiResponse[List[ScheduleSessionResponse]], summary="FR-68: Xem thời khóa biểu cá nhân")
 def get_personal_schedule(
+    class_id: Optional[int] = Query(None, description="Lọc theo lớp học"),
+    from_date: Optional[date] = Query(None, description="Từ ngày"),
+    to_date: Optional[date] = Query(None, description="Đến ngày"),
     payload: dict = Depends(get_current_user_payload),
     db: Session = Depends(get_db)
 ):
     user_id = int(payload["sub"])
     role = payload.get("role", "")
-    schedules = ScheduleService.get_personal_schedule(db, user_id=user_id, role=role)
+    schedules = ScheduleService.get_personal_schedule(
+        db, user_id=user_id, role=role, class_id=class_id, from_date=from_date, to_date=to_date
+    )
     return ApiResponse(data=schedules, message="Thời khóa biểu cá nhân")
 

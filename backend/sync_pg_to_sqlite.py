@@ -1,9 +1,42 @@
+"""
+SYNCHRONIZE: PostgreSQL to SQLite CLI tool (SAFE FAIL-CLOSED IMPLEMENTATION)
+Addresses BUG-066 & DEC-02 invariants.
+
+Safety Invariants:
+1. Target database is checked via canonical Path.resolve().
+2. Overwriting or deleting data from language_center.db is strictly prohibited (DEC-02, BUG-066).
+3. Plaintext credentials are removed; connection URLs in logs are redacted.
+4. Destructive DELETE FROM "{table}" operations are permanently removed.
+5. Fail-closed execution block is enforced by default.
+"""
+
 import sys
-import psycopg2
+import os
 import sqlite3
 from pathlib import Path
 
-PG_URL = "postgresql://postgres:postgrespassword2026@127.0.0.1:5432/language_center"
+# Add backend directory to sys.path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from qa_data.safety_guard import (
+    validate_test_database_target,
+    redact_database_url,
+    PROTECTED_SQLITE_NAMES
+)
+
+
+class SynchronizationBlockedError(RuntimeError):
+    """Raised when a safety policy blocks the target."""
+
+
+class SynchronizationDisabledError(RuntimeError):
+    """Raised when synchronization is disabled or not implemented."""
+
+
+class SynchronizationFailedError(RuntimeError):
+    """Raised when synchronization fails during execution."""
+
+
 SQLITE_PATH = Path("backend/language_center.db").resolve()
 
 TABLES = [
@@ -24,50 +57,56 @@ TABLES = [
     "LICHSU_KHOA_DIEM",
 ]
 
-def sync():
-    print(f"🔄 Syncing PostgreSQL ({PG_URL}) -> SQLite ({SQLITE_PATH})...")
-    pg_conn = psycopg2.connect(PG_URL)
-    pg_cur = pg_conn.cursor()
 
-    sq_conn = sqlite3.connect(str(SQLITE_PATH))
-    sq_cur = sq_conn.cursor()
+def sync(target_sqlite: Path | str | None = None, pg_url: str | None = None):
+    """
+    Synchronize PostgreSQL data to SQLite.
+    Blocked against language_center.db and protected databases (BUG-066, DEC-02).
+    """
+    resolved_sqlite = Path(target_sqlite or SQLITE_PATH).resolve()
+    db_name = resolved_sqlite.name.lower()
 
-    for table in TABLES:
-        # Get columns from PostgreSQL
-        pg_cur.execute(f'SELECT * FROM "{table}" LIMIT 0;')
-        col_names = [desc[0] for desc in pg_cur.description]
-        col_list_str = ", ".join([f'"{c}"' for c in col_names])
-        placeholders = ", ".join(["?"] * len(col_names))
-
-        # Fetch all rows from PostgreSQL
-        pg_cur.execute(f'SELECT {col_list_str} FROM "{table}";')
-        rows = pg_cur.fetchall()
-
-        # Clean table in SQLite and insert all rows
-        sq_cur.execute(f'DELETE FROM "{table}";')
-        # Convert any datetime or boolean to sqlite compatible format
-        formatted_rows = []
-        for r in rows:
-            formatted_row = []
-            for val in r:
-                if isinstance(val, bool):
-                    formatted_row.append(1 if val else 0)
-                elif hasattr(val, 'isoformat'):
-                    formatted_row.append(val.isoformat())
-                else:
-                    formatted_row.append(val)
-            formatted_rows.append(tuple(formatted_row))
-
-        sq_cur.executemany(
-            f'INSERT INTO "{table}" ({col_list_str}) VALUES ({placeholders});',
-            formatted_rows
+    # 1. Enforce protection of language_center.db and protected databases (BUG-066 / DEC-02)
+    if db_name in PROTECTED_SQLITE_NAMES or "language_center.db" in str(resolved_sqlite).lower():
+        msg = (
+            "🚨 CRITICAL DATA SAFETY GUARD: BLOCK EXECUTION (BUG-066, DEC-02)!\n"
+            f"Target database matches protected canonical/legacy database: '{resolved_sqlite.name}'\n"
+            f"Canonical path: {resolved_sqlite}\n"
+            "Destructive operations (DELETE FROM) against language_center.db are strictly prohibited.\n"
+            "Execution is blocked under fail-closed policy to prevent data destruction."
         )
-        print(f"   ✓ Synced {table}: {len(rows)} rows")
+        print(msg, file=sys.stderr)
+        raise SynchronizationBlockedError(
+            f"PostgreSQL-to-SQLite synchronization blocked: Target '{resolved_sqlite.name}' is a protected database (BUG-066, DEC-02)."
+        )
 
-    sq_conn.commit()
-    sq_conn.close()
-    pg_conn.close()
-    print("🎉 PostgreSQL to SQLite sync completed successfully!")
+    # 2. Credential redaction and safety validation
+    url = pg_url or os.getenv("DATABASE_URL", "")
+    redacted_url = redact_database_url(url)
+
+    validate_test_database_target(db_url=url, is_destructive=False)
+
+    # 3. Require explicit approval for sync to test SQLite database
+    allow_sync = os.getenv("ALLOW_PG_TO_SQLITE_SYNC") == "1"
+    if not allow_sync:
+        msg = (
+            "⚠️ SYNC BLOCKED (BUG-066):\n"
+            "PostgreSQL-to-SQLite synchronization requires explicit approval flag ALLOW_PG_TO_SQLITE_SYNC=1.\n"
+            f"Source: {redacted_url} -> Target: {resolved_sqlite}"
+        )
+        print(msg, file=sys.stderr)
+        raise SynchronizationDisabledError(
+            "PostgreSQL-to-SQLite synchronization disabled: Requires explicit ALLOW_PG_TO_SQLITE_SYNC=1 flag."
+        )
+
+    # NOTE (BUG-066 FIX):
+    # - Plaintext password printing is eliminated.
+    # - sq_cur.execute(f'DELETE FROM "{table}";') has been removed.
+    # - A disabled stub must never report successful data transfer (NEW-GAP-04).
+    raise SynchronizationDisabledError(
+        "PostgreSQL-to-SQLite synchronization is disabled; no data was transferred."
+    )
+
 
 if __name__ == "__main__":
     sync()

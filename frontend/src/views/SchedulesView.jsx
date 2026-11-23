@@ -48,9 +48,11 @@ export const SchedulesView = () => {
   const [historyFilter, setHistoryFilter] = useState('all'); // 'all' | 'upcoming' | 'past'
   const [selectedClassId, setSelectedClassId] = useState('');
   const [selectedTeacherId, setSelectedTeacherId] = useState('');
+  const [selectedClassroomId, setSelectedClassroomId] = useState('');
   const [searchTerm, setSearchTerm] = useState('');
   const [showTeacherDropdown, setShowTeacherDropdown] = useState(false);
   const [showClassDropdown, setShowClassDropdown] = useState(false);
+  const [showClassroomDropdown, setShowClassroomDropdown] = useState(false);
 
   // Weekly Timetable Navigation (starts from current week's Monday)
   const [currentWeekStart, setCurrentWeekStart] = useState(() => {
@@ -191,6 +193,7 @@ export const SchedulesView = () => {
       if (!e.target.closest('.schedule-filter-dropdown')) {
         setShowTeacherDropdown(false);
         setShowClassDropdown(false);
+        setShowClassroomDropdown(false);
       }
     };
     document.addEventListener('mousedown', handleClickOutside);
@@ -216,6 +219,54 @@ export const SchedulesView = () => {
       }))
       .sort((a, b) => (a.code || '').localeCompare(b.code || '', 'vi'));
   }, [classes]);
+
+  // Distinct list for Classroom filter button
+  const availableClassrooms = useMemo(() => {
+    return (classrooms || [])
+      .filter(r => r && (r.id || r.room_code))
+      .map(r => ({
+        id: r.id,
+        code: r.room_code || `Phòng ${r.id}`,
+        name: r.room_code ? `${r.room_code} - ${r.room_name || 'Phòng học'}` : `Phòng ${r.id}`
+      }))
+      .sort((a, b) => (a.code || '').localeCompare(b.code || '', 'vi'));
+  }, [classrooms]);
+
+  // Auto-align weekly grid & month calendar to the selected class schedule
+  useEffect(() => {
+    if (!selectedClassId) return;
+    const targetSessions = schedules.filter(s => String(s.class_id) === String(selectedClassId));
+    let targetDateStr = null;
+    if (targetSessions.length > 0) {
+      const upcoming = targetSessions
+        .filter(s => s.session_date >= todayStr)
+        .sort((a, b) => a.session_date.localeCompare(b.session_date));
+      if (upcoming.length > 0) {
+        targetDateStr = upcoming[0].session_date;
+      } else {
+        const sorted = [...targetSessions].sort((a, b) => a.session_date.localeCompare(b.session_date));
+        targetDateStr = sorted[0].session_date;
+      }
+    } else {
+      const cls = classes.find(c => String(c.id) === String(selectedClassId));
+      if (cls && cls.start_date) {
+        targetDateStr = cls.start_date;
+      }
+    }
+
+    if (targetDateStr) {
+      const targetDate = new Date(targetDateStr + 'T00:00:00');
+      if (!isNaN(targetDate.getTime())) {
+        const day = targetDate.getDay();
+        const diff = (day === 0 ? -6 : 1) - day;
+        const monday = new Date(targetDate);
+        monday.setDate(targetDate.getDate() + diff);
+        monday.setHours(0, 0, 0, 0);
+        setCurrentWeekStart(monday);
+        setCurrentMonth(new Date(targetDate.getFullYear(), targetDate.getMonth(), 1));
+      }
+    }
+  }, [selectedClassId, schedules, classes, todayStr]);
 
   // Compute semester bounds and weeks across all sessions
   const semesterInfo = useMemo(() => {
@@ -274,8 +325,8 @@ export const SchedulesView = () => {
     return { minDate, maxDate, weeks };
   }, [schedules, classes]);
 
-  // Filtered schedules by Search text, Teacher, and Class
-  const filteredSchedules = useMemo(() => {
+  // Base filtered schedules by Search text, Teacher, Classroom, and Class
+  const baseFilteredSchedules = useMemo(() => {
     return schedules.filter(s => {
       // 1. Text search
       if (searchTerm.trim()) {
@@ -303,28 +354,45 @@ export const SchedulesView = () => {
         }
       }
 
-      // 4. History filter for list view
-      if (viewMode === 'list') {
-        if (historyFilter === 'upcoming' && s.session_date < todayStr) return false;
-        if (historyFilter === 'past' && s.session_date >= todayStr) return false;
+      // 4. Filter by Classroom
+      if (selectedClassroomId) {
+        if (String(s.classroom_id) !== String(selectedClassroomId)) {
+          return false;
+        }
       }
 
       return true;
     });
-  }, [schedules, searchTerm, selectedTeacherId, selectedClassId, historyFilter, viewMode, todayStr]);
+  }, [schedules, searchTerm, selectedTeacherId, selectedClassId, selectedClassroomId]);
 
-  // Counts for tabs
+  // Filtered schedules for list view (applying historyFilter) or grid/month view
+  const filteredSchedules = useMemo(() => {
+    if (viewMode !== 'list') return baseFilteredSchedules;
+    if (historyFilter === 'upcoming') {
+      return baseFilteredSchedules.filter(s => s.session_date >= todayStr);
+    }
+    if (historyFilter === 'past') {
+      return baseFilteredSchedules.filter(s => s.session_date < todayStr);
+    }
+    return baseFilteredSchedules;
+  }, [baseFilteredSchedules, historyFilter, viewMode, todayStr]);
+
+  // Counts for tabs (scoped to active search/teacher/class/room filters)
   const upcomingCount = useMemo(() => {
-    return schedules.filter(s => s.session_date >= todayStr).length;
-  }, [schedules, todayStr]);
+    return baseFilteredSchedules.filter(s => s.session_date >= todayStr).length;
+  }, [baseFilteredSchedules, todayStr]);
 
   const pastCount = useMemo(() => {
-    return schedules.filter(s => s.session_date < todayStr).length;
-  }, [schedules, todayStr]);
+    return baseFilteredSchedules.filter(s => s.session_date < todayStr).length;
+  }, [baseFilteredSchedules, todayStr]);
 
   const confirmedCount = useMemo(() => {
-    return schedules.filter(s => s.is_confirmed).length;
-  }, [schedules]);
+    return baseFilteredSchedules.filter(s => s.is_confirmed).length;
+  }, [baseFilteredSchedules]);
+
+  const allCount = useMemo(() => {
+    return baseFilteredSchedules.length;
+  }, [baseFilteredSchedules]);
 
   // Navigation handlers for week
   const handlePrevWeek = () => {
@@ -895,14 +963,85 @@ export const SchedulesView = () => {
                 )}
               </div>
 
+              {/* Nút tương tác 3: Phòng học */}
+              <div className="relative schedule-filter-dropdown">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowClassroomDropdown(prev => !prev);
+                    setShowTeacherDropdown(false);
+                    setShowClassDropdown(false);
+                  }}
+                  className={`px-3.5 py-2 rounded-2xl text-xs font-bold transition-all cursor-pointer flex items-center gap-2 border shadow-2xs ${
+                    selectedClassroomId
+                      ? 'bg-indigo-600 text-white border-indigo-600 shadow-indigo-200'
+                      : 'bg-white hover:bg-slate-50 border-slate-200/90 text-slate-700'
+                  }`}
+                  title="Lọc thời khóa biểu theo Phòng học"
+                >
+                  <MapPin className={`w-4 h-4 ${selectedClassroomId ? 'text-white' : 'text-indigo-600'}`} />
+                  <span className="max-w-[130px] truncate">
+                    {selectedClassroomId
+                      ? (availableClassrooms.find(r => String(r.id) === String(selectedClassroomId))?.code || 'Phòng học')
+                      : 'Phòng học'}
+                  </span>
+                  <ChevronDown className={`w-3.5 h-3.5 transition-transform ${showClassroomDropdown ? 'rotate-180' : ''} ${selectedClassroomId ? 'text-white/80' : 'text-slate-400'}`} />
+                </button>
+
+                {/* Dropdown Menu Phòng học */}
+                {showClassroomDropdown && (
+                  <div className="absolute left-0 sm:right-0 sm:left-auto mt-2 w-64 bg-white rounded-2xl shadow-xl border border-slate-200/90 py-2 z-40 animate-in fade-in zoom-in-95 duration-150">
+                    <div className="px-3 py-1.5 text-[10px] font-black uppercase tracking-wider text-slate-400 border-b border-slate-100 flex items-center justify-between">
+                      <span>Lọc theo Phòng học</span>
+                      <span className="text-slate-400 font-mono">{availableClassrooms.length} phòng</span>
+                    </div>
+                    <div className="max-h-60 overflow-y-auto py-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedClassroomId('');
+                          setShowClassroomDropdown(false);
+                        }}
+                        className={`w-full px-3.5 py-2 text-left text-xs font-medium flex items-center justify-between hover:bg-slate-50 cursor-pointer ${
+                          !selectedClassroomId ? 'text-indigo-600 font-bold bg-indigo-50/50' : 'text-slate-700'
+                        }`}
+                      >
+                        <span>Tất cả phòng học</span>
+                        {!selectedClassroomId && <Check className="w-3.5 h-3.5 text-indigo-600" />}
+                      </button>
+                      {availableClassrooms.map((r) => {
+                        const isSelected = String(selectedClassroomId) === String(r.id);
+                        return (
+                          <button
+                            key={r.id}
+                            type="button"
+                            onClick={() => {
+                              setSelectedClassroomId(r.id);
+                              setShowClassroomDropdown(false);
+                            }}
+                            className={`w-full px-3.5 py-2 text-left text-xs font-medium flex items-center justify-between hover:bg-slate-50 cursor-pointer ${
+                              isSelected ? 'text-indigo-600 font-bold bg-indigo-50/50' : 'text-slate-700'
+                            }`}
+                          >
+                            <span className="truncate pr-2">{r.name}</span>
+                            {isSelected && <Check className="w-3.5 h-3.5 text-indigo-600 shrink-0" />}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+
               {/* Nút Đặt lại bộ lọc (Reset) khi có điều kiện lọc đang kích hoạt */}
-              {(searchTerm || selectedTeacherId || selectedClassId) && (
+              {(searchTerm || selectedTeacherId || selectedClassId || selectedClassroomId) && (
                 <button
                   type="button"
                   onClick={() => {
                     setSearchTerm('');
                     setSelectedTeacherId('');
                     setSelectedClassId('');
+                    setSelectedClassroomId('');
                   }}
                   className="px-3 py-2 text-xs font-bold text-rose-600 hover:bg-rose-50 rounded-2xl border border-rose-200/80 transition cursor-pointer flex items-center gap-1 active:scale-95 shadow-2xs"
                   title="Xóa toàn bộ bộ lọc"
@@ -1376,7 +1515,7 @@ export const SchedulesView = () => {
                     : 'bg-slate-50 text-slate-600 hover:bg-slate-100 border border-slate-200'
                 }`}
               >
-                Tất cả ({schedules.length})
+                Tất cả ({allCount})
               </button>
               <button
                 type="button"

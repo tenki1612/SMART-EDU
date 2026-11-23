@@ -122,13 +122,16 @@ def run_suite():
     assert parent_a_user.id != parent_b_user.id, "Parent A and Parent B must be distinct users"
 
     # Tạo JWT headers
-    student1_token = create_access_token(str(student1_user_id), RoleEnum.STUDENT.value)
+    s1_tv = getattr(student1_user, "token_version", 0) or 0
+    student1_token = create_access_token(str(student1_user_id), RoleEnum.STUDENT.value, token_version=s1_tv)
     student1_headers = {"Authorization": f"Bearer {student1_token}"}
 
-    parent_a_token = create_access_token(str(parent_a_user.id), RoleEnum.PARENT.value)
+    pa_tv = getattr(parent_a_user, "token_version", 0) or 0
+    parent_a_token = create_access_token(str(parent_a_user.id), RoleEnum.PARENT.value, token_version=pa_tv)
     parent_a_headers = {"Authorization": f"Bearer {parent_a_token}"}
 
-    parent_b_token = create_access_token(str(parent_b_user.id), RoleEnum.PARENT.value)
+    pb_tv = getattr(parent_b_user, "token_version", 0) or 0
+    parent_b_token = create_access_token(str(parent_b_user.id), RoleEnum.PARENT.value, token_version=pb_tv)
     parent_b_headers = {"Authorization": f"Bearer {parent_b_token}"}
 
     db.close()

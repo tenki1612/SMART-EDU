@@ -162,7 +162,8 @@ def tokens():
         users = {u.username: u for u in db.query(User).all()}
         def make_token(u):
             role_val = u.role.value if hasattr(u.role, 'value') else str(u.role)
-            return {"Authorization": f"Bearer {create_access_token(str(u.id), role=role_val)}"}
+            tv = getattr(u, 'token_version', 0) or 0
+            return {"Authorization": f"Bearer {create_access_token(str(u.id), role=role_val, token_version=tv)}"}
         return {
             "admin": make_token(users["qa_admin"]),
             "staff": make_token(users["qa_staff"]),

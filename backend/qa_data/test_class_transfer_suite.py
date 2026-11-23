@@ -74,7 +74,8 @@ def run_suite():
     stu2 = db.query(Student).filter(Student.id != student_id, Student.is_deleted == False).first()
     assert stu2 is not None, "Student 2 record not found"
     stu2_user = db.query(User).filter(User.id == stu2.user_id).first()
-    student2_token = create_access_token(str(stu2_user.id), RoleEnum.STUDENT.value)
+    stu2_tv = getattr(stu2_user, "token_version", 0) or 0
+    student2_token = create_access_token(str(stu2_user.id), RoleEnum.STUDENT.value, token_version=stu2_tv)
     student2_headers = {"Authorization": f"Bearer {student2_token}"}
 
     # Tìm danh sách giảng viên để test phân quyền & IDOR giảng viên (BUG-02)
@@ -84,13 +85,13 @@ def run_suite():
     teacher2 = teachers[1]
     teacher3 = teachers[2]
 
-    teacher1_token = create_access_token(str(teacher1.user_id), RoleEnum.TEACHER.value)
+    teacher1_token = create_access_token(str(teacher1.user_id), RoleEnum.TEACHER.value, token_version=0)
     teacher1_headers = {"Authorization": f"Bearer {teacher1_token}"}
 
-    teacher2_token = create_access_token(str(teacher2.user_id), RoleEnum.TEACHER.value)
+    teacher2_token = create_access_token(str(teacher2.user_id), RoleEnum.TEACHER.value, token_version=0)
     teacher2_headers = {"Authorization": f"Bearer {teacher2_token}"}
 
-    teacher3_token = create_access_token(str(teacher3.user_id), RoleEnum.TEACHER.value)
+    teacher3_token = create_access_token(str(teacher3.user_id), RoleEnum.TEACHER.value, token_version=0)
     teacher3_headers = {"Authorization": f"Bearer {teacher3_token}"}
 
     db.close()

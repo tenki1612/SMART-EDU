@@ -6,6 +6,7 @@ from app.modules.classes.models import Class, ClassStudent
 from app.modules.courses.models import Course
 from app.modules.teachers.models import Teacher
 from app.modules.students.models import Student
+from app.modules.classrooms.models import Classroom
 from app.modules.grades.models import GradeRecord
 from app.modules.enrollments.models import EnrollmentRequest
 from app.core.permissions import RoleEnum
@@ -18,6 +19,35 @@ class ClassService:
         teacher_name = cls.teacher.user.full_name if (cls.teacher and cls.teacher.user) else None
         course_title = cls.course.title if cls.course else None
         target_level = cls.course.target_level if cls.course else None
+
+        # Trích xuất thông tin lịch học tổng hợp từ cls.schedules
+        classroom_id = None
+        room_code = None
+        days_of_week = None
+        start_time = None
+        end_time = None
+        slot_name = None
+        schedule_summary = None
+        total_sessions = 0
+
+        active_schedules = [s for s in (cls.schedules or []) if not s.is_deleted]
+        total_sessions = len(active_schedules)
+        if active_schedules:
+            sorted_schedules = sorted(active_schedules, key=lambda s: (s.session_date, s.start_time))
+            first_s = sorted_schedules[0]
+            classroom_id = first_s.classroom_id
+            room_code = first_s.classroom.room_code if first_s.classroom else None
+            start_time = first_s.start_time
+            end_time = first_s.end_time
+            slot_name = first_s.slot_name
+            
+            weekday_names = ["T2", "T3", "T4", "T5", "T6", "T7", "CN"]
+            distinct_days = sorted(list({s.session_date.weekday() for s in active_schedules}))
+            days_of_week = distinct_days
+            days_label = ", ".join([weekday_names[d] for d in distinct_days])
+            room_label = f" • {room_code}" if room_code else ""
+            schedule_summary = f"{days_label} ({start_time} - {end_time}){room_label}"
+
         return {
             "id": cls.id,
             "class_code": cls.class_code,
@@ -33,7 +63,15 @@ class ClassService:
             "opening_date": cls.opening_date or cls.start_date,
             "start_date": cls.start_date,
             "end_date": cls.end_date,
-            "status": cls.status
+            "status": cls.status,
+            "classroom_id": classroom_id,
+            "room_code": room_code,
+            "days_of_week": days_of_week,
+            "start_time": start_time,
+            "end_time": end_time,
+            "slot_name": slot_name,
+            "schedule_summary": schedule_summary,
+            "total_sessions": total_sessions
         }
 
     @staticmethod
@@ -83,8 +121,31 @@ class ClassService:
             status=initial_status
         )
         db.add(cls)
-        db.commit()
-        db.refresh(cls)
+        db.flush()
+
+        try:
+            # Tự động sinh lịch học ban đầu nếu được cung cấp (trong cùng transaction - BUG-018)
+            if data.days_of_week and data.start_time and data.end_time:
+                from app.modules.schedules.service import ScheduleService
+                ScheduleService.sync_class_schedule(
+                    db=db,
+                    class_id=cls.id,
+                    teacher_id=cls.teacher_id,
+                    classroom_id=data.classroom_id,
+                    days_of_week=data.days_of_week,
+                    start_time=data.start_time,
+                    end_time=data.end_time,
+                    slot_name=data.slot_name,
+                    start_date=cls.start_date,
+                    end_date=cls.end_date,
+                    auto_commit=False
+                )
+            db.commit()
+            db.refresh(cls)
+        except Exception:
+            db.rollback()
+            raise
+
         return ClassService._format_class_response(cls)
 
     @staticmethod
@@ -93,6 +154,11 @@ class ClassService:
         if not cls:
             raise NotFoundException("Lớp học", class_id)
         
+        # BUG-020-R4: Lưu giá trị cũ trước khi bị mutation bởi payload
+        old_start_date = cls.start_date
+        old_end_date = cls.end_date
+        old_teacher_id = cls.teacher_id
+
         today = date.today()
         if data.opening_date is not None:
             if data.opening_date < today:
@@ -104,6 +170,10 @@ class ClassService:
             if effective_opening and data.start_date < effective_opening:
                 raise BusinessException("Thời gian bắt đầu học thực tế không được trước thời gian mở lớp.")
             cls.start_date = data.start_date
+            # Tự động tính lại ngày kết thúc nếu không nhập thủ công end_date
+            if data.end_date is None and cls.course:
+                weeks = cls.course.duration_weeks if (cls.course.duration_weeks and cls.course.duration_weeks > 0) else 12
+                cls.end_date = data.start_date + timedelta(weeks=weeks)
         
         if data.teacher_id is not None:
             if data.teacher_id > 0:
@@ -119,17 +189,145 @@ class ClassService:
                 raise BusinessException("Sức chứa tối đa không được nhỏ hơn sĩ số hiện tại của lớp.")
             cls.max_capacity = data.max_capacity
         
-        if data.start_date is not None:
-            cls.start_date = data.start_date
-            # Tự động tính lại ngày kết thúc nếu không nhập thủ công end_date
-            if data.end_date is None and cls.course:
-                weeks = cls.course.duration_weeks if (cls.course.duration_weeks and cls.course.duration_weeks > 0) else 12
-                cls.end_date = data.start_date + timedelta(weeks=weeks)
         if data.end_date is not None:
             cls.end_date = data.end_date
         if data.status is not None:
             ClassService.validate_class_status_transition(cls, data.status)
             cls.status = data.status
+
+        # BUG-020-R1 / BUG-019: Bảo toàn toàn bộ các session hiện có khi chỉnh sửa lớp
+        # 1. Chỉnh sửa metadata (tên, max_capacity, status, opening_date...) không làm thay đổi timetable.
+        # 2. Chỉnh sửa giáo viên hoặc phòng học không xóa/gộp session mà cập nhật từng session và check xung đột.
+        # 3. Phân biệt rõ PUT full-payload gửi kèm lịch cũ với yêu cầu thay đổi lịch thực sự.
+        active_schedules = [s for s in (cls.schedules or []) if not s.is_deleted]
+
+        # Xử lý cập nhật giáo viên an toàn
+        teacher_changed = (data.teacher_id is not None and cls.teacher_id != old_teacher_id)
+        if teacher_changed:
+            if cls.teacher_id:
+                from app.modules.schedules.conflict_checker import ScheduleConflictChecker
+                for s in active_schedules:
+                    if s.status != "COMPLETED" and (not s.session_date or s.session_date >= today):
+                        has_conflict, c_type, msg = ScheduleConflictChecker.check_conflicts(
+                            db=db,
+                            classroom_id=s.classroom_id,
+                            teacher_id=cls.teacher_id,
+                            session_date=s.session_date,
+                            start_time=s.start_time,
+                            end_time=s.end_time,
+                            exclude_session_id=s.id,
+                            class_id=cls.id
+                        )
+                        if has_conflict:
+                            raise BusinessException(f"Không thể đổi giáo viên cho lớp: {msg}")
+            for s in active_schedules:
+                if s.status != "COMPLETED" and (not s.session_date or s.session_date >= today):
+                    s.teacher_id = cls.teacher_id
+
+        # Xử lý cập nhật phòng học an toàn
+        existing_classroom_ids = {s.classroom_id for s in active_schedules if s.classroom_id is not None}
+        classroom_changed = (
+            data.classroom_id is not None 
+            and data.classroom_id > 0 
+            and (not existing_classroom_ids or data.classroom_id not in existing_classroom_ids)
+        )
+        if classroom_changed:
+            classroom = db.query(Classroom).filter(Classroom.id == data.classroom_id, Classroom.is_deleted == False).first()
+            if not classroom:
+                raise NotFoundException("Phòng học", data.classroom_id)
+            from app.modules.schedules.conflict_checker import ScheduleConflictChecker
+            for s in active_schedules:
+                if s.status != "COMPLETED" and (not s.session_date or s.session_date >= today):
+                    has_conflict, c_type, msg = ScheduleConflictChecker.check_conflicts(
+                        db=db,
+                        classroom_id=data.classroom_id,
+                        teacher_id=s.teacher_id,
+                        session_date=s.session_date,
+                        start_time=s.start_time,
+                        end_time=s.end_time,
+                        exclude_session_id=s.id,
+                        class_id=cls.id
+                    )
+                    if has_conflict:
+                        raise BusinessException(f"Không thể đổi phòng học cho lớp: {msg}")
+            for s in active_schedules:
+                if s.status != "COMPLETED" and (not s.session_date or s.session_date >= today):
+                    s.classroom_id = data.classroom_id
+
+        # Xử lý điều chỉnh ngày bắt đầu / kết thúc
+        if data.start_date is not None and old_start_date and data.start_date > old_start_date:
+            for s in active_schedules:
+                if s.status != "COMPLETED" and s.session_date < cls.start_date:
+                    s.is_deleted = True
+        if data.end_date is not None and old_end_date and cls.end_date < old_end_date:
+            for s in active_schedules:
+                if s.status != "COMPLETED" and s.session_date > cls.end_date:
+                    s.is_deleted = True
+
+        # Xử lý cấu hình thời khóa biểu (days_of_week / start_time / end_time)
+        if not active_schedules:
+            # Chưa có lịch học, sinh lịch ban đầu nếu có đủ thông tin
+            if data.days_of_week and data.start_time and data.end_time:
+                from app.modules.schedules.service import ScheduleService
+                ScheduleService.sync_class_schedule(
+                    db=db,
+                    class_id=cls.id,
+                    teacher_id=cls.teacher_id,
+                    classroom_id=data.classroom_id,
+                    days_of_week=data.days_of_week,
+                    start_time=data.start_time,
+                    end_time=data.end_time,
+                    slot_name=data.slot_name,
+                    start_date=cls.start_date,
+                    end_date=cls.end_date,
+                    auto_commit=False,
+                    replace_existing_uncompleted=False
+                )
+        else:
+            existing_slots = {(s.start_time, s.end_time) for s in active_schedules}
+            existing_days = {s.session_date.weekday() for s in active_schedules}
+            
+            incoming_days = set(data.days_of_week) if data.days_of_week is not None else None
+            incoming_slot = (data.start_time, data.end_time) if (data.start_time is not None and data.end_time is not None) else None
+            
+            days_changed = (incoming_days is not None and incoming_days != existing_days)
+            slot_changed = (incoming_slot is not None and incoming_slot not in existing_slots)
+            
+            if days_changed or slot_changed:
+                if len(existing_slots) > 1:
+                    # Lớp học có nhiều ca khác nhau trong ngày/tuần: API cập nhật lớp chung không đủ dữ liệu để biết đổi ca nào
+                    raise BusinessException(
+                        "Lớp học có nhiều ca học khác nhau trong lịch. Không thể thay đổi giờ học thông qua API cập nhật lớp chung vì chưa xác định được ca học cụ thể cần thay đổi. Vui lòng sử dụng API quản lý buổi học riêng (/schedules/{session_id}) để điều chỉnh từng ca."
+                    )
+                else:
+                    # Lớp học đơn ca, đồng bộ thay thế an toàn
+                    from app.modules.schedules.service import ScheduleService
+                    ScheduleService.sync_class_schedule(
+                        db=db,
+                        class_id=cls.id,
+                        teacher_id=cls.teacher_id,
+                        classroom_id=data.classroom_id,
+                        days_of_week=data.days_of_week,
+                        start_time=data.start_time,
+                        end_time=data.end_time,
+                        slot_name=data.slot_name,
+                        start_date=cls.start_date,
+                        end_date=cls.end_date,
+                        auto_commit=False,
+                        replace_existing_uncompleted=True
+                    )
+            elif data.end_date is not None and old_end_date and cls.end_date > old_end_date:
+                # Kéo dài thời gian học cho tất cả các ca hiện có
+                from app.modules.schedules.service import ScheduleService
+                ScheduleService.sync_class_schedule(
+                    db=db,
+                    class_id=cls.id,
+                    teacher_id=cls.teacher_id,
+                    start_date=cls.start_date,
+                    end_date=cls.end_date,
+                    auto_commit=False,
+                    replace_existing_uncompleted=False
+                )
         
         db.commit()
         db.refresh(cls)
@@ -272,6 +470,13 @@ class ClassService:
             raise NotFoundException("Giáo viên", teacher_id)
         
         cls.teacher_id = teacher_id
+        from app.modules.schedules.service import ScheduleService
+        ScheduleService.sync_class_schedule(
+            db=db,
+            class_id=cls.id,
+            teacher_id=teacher_id,
+            auto_commit=False
+        )
         db.commit()
         db.refresh(cls)
         return ClassService._format_class_response(cls)

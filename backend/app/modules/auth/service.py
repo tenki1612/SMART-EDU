@@ -96,6 +96,9 @@ class AuthService:
             
             if user.failed_login_attempts >= MAX_FAILED_ATTEMPTS:
                 user.locked_until = datetime.now(timezone.utc) + timedelta(minutes=LOCKOUT_MINUTES)
+                # D-03 & BUG-075: Atomic increment to prevent lost updates during concurrent lockout/revocation
+                from app.modules.accounts.service import AccountService
+                AccountService.increment_token_version(db, user.id)
                 db.commit()
                 raise BusinessException(
                     f"Bạn đã nhập sai mật khẩu 5 lần. Tài khoản đã bị khóa tạm thời trong {LOCKOUT_MINUTES} phút để bảo mật. Vui lòng thử lại sau."
@@ -112,7 +115,11 @@ class AuthService:
         user.locked_until = None
         db.commit()
 
-        token = create_access_token(subject=user.id, role=user.role.value)
+        # BUG-076: Validate token_version before issuance; no fallback to 0
+        if user.token_version is None or not isinstance(user.token_version, int):
+            raise BusinessException("Tài khoản chưa có token version hợp lệ. Vui lòng liên hệ quản trị viên.")
+
+        token = create_access_token(subject=user.id, role=user.role.value, token_version=user.token_version)
         return TokenResponse(
             access_token=token,
             user_id=user.id,
@@ -167,7 +174,8 @@ class AuthService:
             hashed_password=get_password_hash(req.password),
             role=chosen_role,
             phone=req.phone.strip() if req.phone else None,
-            is_active=True
+            is_active=True,
+            token_version=0
         )
         db.add(user)
         db.flush()
@@ -185,7 +193,11 @@ class AuthService:
         db.commit()
         db.refresh(user)
 
-        token = create_access_token(subject=user.id, role=user.role.value)
+        # BUG-076: Validate token_version before issuance
+        if user.token_version is None or not isinstance(user.token_version, int):
+            raise BusinessException("Không thể cấp token: token_version không hợp lệ.")
+
+        token = create_access_token(subject=user.id, role=user.role.value, token_version=user.token_version)
         return TokenResponse(
             access_token=token,
             user_id=user.id,
@@ -344,6 +356,9 @@ class AuthService:
         user.locked_until = None
         user.reset_token = None
         user.reset_token_expires_at = None
+        # D-02 & BUG-075: Atomic increment to revoke all existing sessions
+        from app.modules.accounts.service import AccountService
+        AccountService.increment_token_version(db, user.id)
         db.commit()
 
         return ResetPasswordResponse(

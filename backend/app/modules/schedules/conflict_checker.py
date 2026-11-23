@@ -17,10 +17,11 @@ class ScheduleConflictChecker:
         session_date: date,
         start_time: str,
         end_time: str,
-        exclude_session_id: Optional[int] = None
+        exclude_session_id: Optional[int] = None,
+        class_id: Optional[int] = None
     ) -> Tuple[bool, Optional[str], str]:
         """
-        Kiểm tra xung đột phòng học hoặc giáo viên (FR-65).
+        Kiểm tra xung đột phòng học, giáo viên, và thời gian của lớp học (FR-65).
         Trả về (has_conflict, conflict_type, message)
         """
         # 1. Kiểm tra xung đột phòng học
@@ -62,6 +63,25 @@ class ScheduleConflictChecker:
                     "TEACHER_CONFLICT", 
                     f"Xung đột giáo viên: Giảng viên {teacher_name} đã có lịch dạy lớp {class_code} từ {s.start_time} đến {s.end_time} vào ngày {session_date}."
                 )
+
+        # 3. Kiểm tra xung đột lịch học của chính lớp học (Một lớp không thể có 2 buổi học chồng lấn thời gian)
+        if class_id:
+            class_sessions = db.query(ScheduleSession).filter(
+                ScheduleSession.class_id == class_id,
+                ScheduleSession.session_date == session_date,
+                ScheduleSession.status != "CANCELLED",
+                ScheduleSession.is_deleted == False
+            )
+            if exclude_session_id:
+                class_sessions = class_sessions.filter(ScheduleSession.id != exclude_session_id)
+            for s in class_sessions.all():
+                if ScheduleConflictChecker._is_time_overlap(start_time, end_time, s.start_time, s.end_time):
+                    class_code = s.session_class.class_code if s.session_class else f"ID {class_id}"
+                    return (
+                        True,
+                        "CLASS_TIME_OVERLAP",
+                        f"Xung đột lịch lớp học: Lớp {class_code} đã có buổi học khác từ {s.start_time} đến {s.end_time} vào ngày {session_date} (bị chồng lấn thời gian)."
+                    )
 
         return (False, None, "Không có xung đột lịch. Thời khóa biểu hợp lệ.")
 

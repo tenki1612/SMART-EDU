@@ -21,6 +21,9 @@ class User(Base, TimestampMixin):
     avatar_url = Column("AnhDaiDien", String(500), nullable=True)
     is_active = Column("TrangThai", Boolean, default=True)
 
+    # Token version for session invalidation & revocation (BUG-001)
+    token_version = Column("TokenVersion", Integer, default=0, nullable=False, server_default="0")
+
     # Security: Login Lockout & Password Reset
     failed_login_attempts = Column("SoLanDangNhapSai", Integer, default=0, nullable=False)
     locked_until = Column("ThoiGianKhoa", DateTime, nullable=True)

@@ -1,7 +1,7 @@
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 from app.core.database import get_db
-from app.core.permissions import get_current_user_payload
+from app.core.permissions import get_current_user_payload, require_roles, RoleEnum
 from app.common.response import ApiResponse
 from app.modules.accounts.models import User
 from app.modules.auth.schemas import (
@@ -24,16 +24,33 @@ def register(req: RegisterRequest, db: Session = Depends(get_db)):
     return ApiResponse(data=result, message="Đăng ký tài khoản thành công")
 
 @router.post("/logout", response_model=ApiResponse[dict], summary="FR-02: Đăng xuất")
-def logout(payload: dict = Depends(get_current_user_payload)):
+def logout(
+    payload: dict = Depends(get_current_user_payload),
+    db: Session = Depends(get_db)
+):
+    # D-01 & BUG-075: Revoke all active user sessions by atomic token_version increment
+    user_id = int(payload["sub"])
+    from app.modules.accounts.service import AccountService
+    AccountService.increment_token_version(db, user_id)
+    db.commit()
     return ApiResponse(data={"logged_out": True}, message="Đăng xuất khỏi hệ thống thành công")
 
 @router.get("/me", response_model=ApiResponse[UserInfoResponse], summary="FR-04: Lấy thông tin phiên đăng nhập & quyền")
 def get_me(payload: dict = Depends(get_current_user_payload), db: Session = Depends(get_db)):
-    user = db.query(User).filter(User.id == int(payload["sub"])).first()
+    user = db.query(User).filter(
+        User.id == int(payload["sub"]),
+        User.is_deleted == False,
+        User.is_active == True
+    ).first()
+    if not user or user.is_locked:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Tài khoản không hợp lệ hoặc đã bị khóa"
+        )
     return ApiResponse(data=user, message="Lấy thông tin người dùng thành công")
 
 @router.get("/roles-permissions", response_model=ApiResponse[list], summary="FR-03: Danh mục vai trò và ma trận phân quyền")
-def get_roles_permissions(payload: dict = Depends(get_current_user_payload)):
+def get_roles_permissions(payload: dict = Depends(require_roles([RoleEnum.ADMIN]))):
     matrix = [
         {"role": "ADMIN", "description": "Toàn quyền quản trị hệ thống, tài khoản, khóa học, phòng học, lớp học"},
         {"role": "ACADEMIC_STAFF", "description": "Quản lý tuyển sinh, duyệt đăng ký, sắp xếp thời khóa biểu, xác nhận điểm, xét duyệt học tiếp"},

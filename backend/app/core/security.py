@@ -12,7 +12,19 @@ def get_password_hash(password: str) -> str:
 def verify_password(plain_password: str, hashed_password: str) -> bool:
     return bcrypt.checkpw(plain_password.encode("utf-8"), hashed_password.encode("utf-8"))
 
-def create_access_token(subject: str | Any, role: str, expires_delta: Optional[timedelta] = None) -> str:
+def create_access_token(
+    subject: str | Any,
+    role: str,
+    token_version: int,
+    expires_delta: Optional[timedelta] = None
+) -> str:
+    """
+    Issue a new JWT access token.
+    BUG-076: token_version is strictly required with NO Python default.
+    """
+    if token_version is None or isinstance(token_version, bool) or not isinstance(token_version, int):
+        raise ValueError("token_version is required and must be a valid integer")
+
     if expires_delta:
         expire = datetime.now(timezone.utc) + expires_delta
     else:
@@ -21,6 +33,7 @@ def create_access_token(subject: str | Any, role: str, expires_delta: Optional[t
     to_encode = {
         "sub": str(subject),
         "role": role,
+        "tv": token_version,
         "exp": expire,
         "iat": datetime.now(timezone.utc)
     }

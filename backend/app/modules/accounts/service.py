@@ -1,4 +1,5 @@
 from typing import List, Optional, Tuple
+from sqlalchemy import update, func
 from sqlalchemy.orm import Session
 from app.modules.accounts.models import User
 from app.core.security import get_password_hash, verify_password
@@ -9,6 +10,31 @@ from app.modules.teachers.models import Teacher
 from app.modules.students.models import Student
 
 class AccountService:
+    @staticmethod
+    def increment_token_version(db: Session, user_id: int) -> int:
+        """
+        Atomically increment TokenVersion for a user in the database (BUG-075).
+        Uses SQL expression `TokenVersion = COALESCE(TokenVersion, 0) + 1` to prevent lost updates
+        under concurrent revocation requests.
+        Refreshes the in-memory ORM instance in the session identity map to prevent stale token_version.
+        Returns the updated token_version.
+        """
+        stmt = (
+            update(User)
+            .where(User.id == user_id)
+            .values(token_version=func.coalesce(User.token_version, 0) + 1)
+        )
+        result = db.execute(stmt)
+        if result.rowcount == 0:
+            raise NotFoundException("Người dùng", user_id)
+        
+        db.flush()
+        user = db.query(User).filter(User.id == user_id).first()
+        if user:
+            db.refresh(user, ["token_version"])
+            return user.token_version
+        return 0
+
     @staticmethod
     def _ensure_role_profile(db: Session, user: User, role: RoleEnum):
         """Tự động đồng bộ profile tương ứng (Teacher/Student) nếu chưa có"""
@@ -120,6 +146,7 @@ class AccountService:
                 raise BusinessException("Không thể hạ quyền Quản trị viên duy nhất đang hoạt động trong hệ thống.")
         
         user.role = new_role
+        AccountService.increment_token_version(db, user_id)
         AccountService._ensure_role_profile(db, user, new_role)
         db.commit()
         db.refresh(user)
@@ -136,14 +163,16 @@ class AccountService:
         
         # Kiểm tra trạng thái hiện tại (nếu đang bị khóa vì bất kỳ lý do gì: is_active=False hoặc bị lockout)
         if user.is_locked:
-            # Mở khóa tài khoản
+            # Mở khóa tài khoản: atomic increment token_version to prevent old tokens reviving
             user.is_active = True
             user.locked_until = None
             user.failed_login_attempts = 0
+            AccountService.increment_token_version(db, user_id)
             message = f"Đã mở khóa và kích hoạt tài khoản '{user.username}' thành công."
         else:
-            # Khóa tài khoản
+            # Khóa tài khoản: atomic increment token_version to immediately revoke active sessions
             user.is_active = False
+            AccountService.increment_token_version(db, user_id)
             message = f"Đã khóa tài khoản '{user.username}'. Người dùng sẽ không thể đăng nhập."
         
         db.commit()
@@ -164,6 +193,7 @@ class AccountService:
         user.failed_login_attempts = 0
         user.locked_until = None
         user.is_active = True
+        AccountService.increment_token_version(db, user_id)
         db.commit()
         return True
 
@@ -179,6 +209,7 @@ class AccountService:
             raise BusinessException("Mật khẩu mới phải có ít nhất 6 ký tự.")
             
         user.hashed_password = get_password_hash(req.new_password)
+        AccountService.increment_token_version(db, user_id)
         db.commit()
         return True
 
@@ -253,5 +284,6 @@ class AccountService:
         # Soft delete
         user.is_deleted = True
         user.is_active = False
+        AccountService.increment_token_version(db, user_id)
         db.commit()
         return True
